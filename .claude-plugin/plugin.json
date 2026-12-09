@@ -1,14 +1,8 @@
 {
   "name": "lean-exposition",
-  "description": "Explain, review and package a Lean 4 theorem's proof as a credited Markdown exposition.",
-  "version": "1.0.0-rc1",
+  "description": "Explain, review and package a Lean 4 proof as a credited Markdown exposition. Follow the example in examples/triangular/.",
+  "version": "1.0.0",
   "license": "MIT",
-  "keywords": [
-    "lean",
-    "lean4",
-    "mathlib",
-    "exposition",
-    "proof"
-  ],
-  "repository": "https://github.com/lpkralv/lean-exposition"
+  "repository": "https://github.com/lpkralv/lean-exposition",
+  "keywords": ["lean", "lean4", "mathlib", "exposition", "proof"]
 }

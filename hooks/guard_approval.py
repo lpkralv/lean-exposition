@@ -4,10 +4,14 @@ from pathlib import Path
 import sys
 
 event = json.load(sys.stdin)
-target = Path(event["tool_input"]["file_path"]).expanduser()
-if not target.is_absolute():
-    target = Path(event["cwd"]) / target
+protected = {"owner-approval.json", ".approval-key"}
+params = event["tool_input"]
+if event.get("tool_name") == "Bash":
+    denied = any(name in params["command"] for name in protected)
+else:
+    target = Path(event["cwd"]) / Path(params["file_path"]).expanduser()
+    denied = target.name in protected or target.resolve().name in protected
 
-if target.name == "owner-approval.json" or target.resolve().name == "owner-approval.json":
+if denied:
     print("Owner approval is set by the owner. Ask them to use approve-release.", file=sys.stderr)
     sys.exit(2)

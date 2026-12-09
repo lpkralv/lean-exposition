@@ -1,5 +1,7 @@
 # From a Lean theorem to a reading copy
 
+Follow the example in [`examples/triangular/`](../examples/triangular/README.md) for the steps to draft, review and export `Example.tri_twice`.
+
 ## Install
 
 In Claude Code, add the marketplace with `/plugin marketplace add https://github.com/lpkralv/lean-exposition` and install with `/plugin install lean-exposition@lean-exposition-local`.
@@ -10,64 +12,37 @@ From a checkout, set `PLUGIN_DIR` to the absolute path of the lean-exposition di
 export PATH="$PLUGIN_DIR/bin:$PATH"
 ```
 
-In Claude Code, load the checkout with `claude --plugin-dir "$PLUGIN_DIR"`. For Codex, link each directory from `$PLUGIN_DIR/skills` into `~/.agents/skills/`. To install the launcher in a separate bin directory, run `"$PLUGIN_DIR/install-launcher"` and keep the checkout in place. Planning requires Python 3.11 or later, elan, the project's pinned Lean toolchain and local dependencies.
+In Claude Code, load the checkout with `claude --plugin-dir "$PLUGIN_DIR"`. For Codex, link each directory from `$PLUGIN_DIR/skills` into `~/.agents/skills/`. To install the launcher in a separate bin directory, run `"$PLUGIN_DIR/install-launcher"` and keep the checkout in place. Install Git and curl for repository and source retrieval, Poppler’s `pdftotext` for pinned papers and `shasum` for bundle verification. Planning requires Python 3.11 or later, elan, the project's pinned Lean toolchain and local dependencies.
 
 The root project must use a declarative `lakefile.toml`. A root `lakefile.lean` is unsupported even with a cached build. Prebuilt dependencies can use executable configurations.
 
-Approval is a local trust boundary. Only the owner runs `approve-release` in an interactive terminal and retypes the displayed 12-character digest. The command refuses a nonempty `LEAN_EXPOSITION_AGENT`, `CLAUDECODE` or `CODEX_THREAD_ID`. An agent with shell access could still forge a local record. The Claude Code hook guards Write and Edit.
+Approval is a local trust boundary. Only the owner runs `approve-release` in an interactive terminal and retypes the displayed 12-character digest. The command refuses a nonempty `LEAN_EXPOSITION_AGENT`, `CLAUDECODE` or `CODEX_THREAD_ID`. The command authenticates the decision, public links and licence with a private per-run key bound to the version directory and both digests. Release requires policy 8 review evidence and confirmation in the owner’s terminal. For an older policy, adopt the manuscript under a current plan. The Claude Code hook guards Write, Edit and Bash commands naming the approval file or key. These controls prevent accidental writes. A process with deliberate access to all the owner’s files can obtain the key.
 
 ## Find the name
 
-In the example, `theorem tri_twice` appears inside `namespace Example`, so its qualified name is `Example.tri_twice`. Hover over a declaration in your Lean editor to check its name and statement. You can also give your agent a file and choose from the statements it finds. [Example source](../pipeline/fixtures/triangular/Example.lean)
+Use the qualified Lean name of the theorem. Hover over the declaration in your Lean editor to check its name and statement. You can also give your agent a file and choose among the declarations it finds.
 
 ## Plan and estimate
 
-From the Lake project, run the command below to do the same local planning yourself. Check the available backends with `lean-exposition backends`. It runs the local CLI login-status commands without submitting a prompt.
+Planning is local. The estimate shows which providers receive staged proof material during drafting and quotes release review separately. Use `lean-exposition backends` to check local provider logins without submitting a prompt.
 
-```sh
-lean-exposition plan --project . --root Example.tri_twice
-```
+To move runs and the shared extractor cache to another volume, set `LEAN_EXPOSITION_STATE` or pass `--state-dir DIR` to each command. The flag takes precedence. Choose a directory outside the Lean project and tool installation.
 
-To keep runs and the shared extractor cache on another volume, set `LEAN_EXPOSITION_STATE` or pass `--state-dir DIR` to each command, including `status` and `run`. The flag takes precedence. Choose a directory outside the Lean project and tool installation.
-
-```sh
-export LEAN_EXPOSITION_STATE="$HOME/lean-exposition-state"
-lean-exposition plan --project . --root Example.tri_twice
-```
-
-The theorem says that twice the sum of the first *n* positive integers equals *n*(*n* + 1). Its **proof closure** follows the declarations Lean used in the statement and proof, recursively. Here it contains three project declarations after generated helpers are grouped with their owners. They are the theorem, the sum `Example.tri`, and `Example.product_step`. In the induction step the next summand contributes 2(*n* + 1) to the doubled sum, changing *n*(*n* + 1) into (*n* + 1)(*n* + 2). The unrelated lemma in the same file as the helper falls outside the closure. The line count covers distinct indexed source lines. Entries without a source range contribute no lines.
-
-Ask your agent to estimate the proof for the intended reader. The triangular-sum example has a planner quote of **21–35 calls** through the credited draft, including possible fixes and retries. This estimate awaits measurement on a live run. Planning is local. Drafting sends staged proof material to the selected providers, and literature stages can search the web. The plan quotes release review separately.
-
-Before planning a paper, discuss the questions that affect its text. The agent suggests defaults, summarizes your answers and waits for confirmation. For a series it records shared wording once. You can use the same CLI from a script. For example, after confirming the audience and the stages allowed to use it, set `owner` to the respondent's name and run
-
-```sh
-lean-exposition owner-questions --root Example.tri_twice --form series.json --question audience
-lean-exposition owner-answer --root Example.tri_twice --form series.json --series --owner "$owner" --question audience --wording "Graduate seminar" --use draft --use review --use revision
-lean-exposition plan --root Example.tri_twice --owner-decisions series.json
-```
-
-Keep the form outside the run directory. Use the same file for the next paper. Without `--series`, an answer applies to its named root and overrides that series answer. The CLI dates each answer and freezes both the form and its effective answers at plan time. For a deferred answer, use `--unresolved` and add `--material` if it blocks release. For a factual credit or publication claim, pin its documentary receipt with `--receipt FILE`. The editor's guide describes the receipt format and source-edition fields. [Owner decisions](EDITOR.md#record-the-owners-decisions)
+Keep the private owner form outside the state directory. Reuse it for another paper in a series. An answer recorded with `owner-answer --series` applies to the series. A root-specific answer takes precedence. The CLI dates each answer and freezes both the form and its effective answers at plan time. To defer an answer, use `--unresolved`. Add `--material` if the open question blocks release. For a factual credit or publication claim, pin its documentary receipt with `--receipt FILE`. [Owner decisions](EDITOR.md#record-the-owners-decisions)
 
 New plans enable review history, owner decisions, citation inventory, stable prompt prefixes, collateral checks and evidence retries. Planning without a form freezes an empty set of permissions. A saved run uses its original manifest. When reproducing an older plan, `plan --legacy-workflow` recreates the historical path. Add its original `--review-workflow FEATURE` selections if it used an earlier opt-in workflow.
 
 ## Run the draft
 
-Approve the quoted providers and a total number of calls, including retries. For example, if you approve 35 calls, run
+Resume drafting with the same run ID. Read SUMMARY.md and NOTES.md when present for the latest disposition, outstanding work and earlier invocations.
 
-```sh
-lean-exposition run RUN_ID --call-cap 35
-```
-
-Resume under the same run ID. Open SUMMARY.md and NOTES.md in its directory first when they exist. They record the latest disposition, outstanding work and earlier invocations.
-
-Open the credited `assembled.md` at the path printed on completion. Keep its SHA-256 and run ID with any comments. The run also prints paths to the Lean facts and final citation ledger. In the ledger, “Pinpoints unverified” means the cited location still needs checking. In the facts, `sorryAx` means the theorem depends on a placeholder proof. Inspect `build/project/root-axioms.log` in the run directory. Even a fully checked theorem assumes every hypothesis in its statement.
+In the final citation ledger, “Pinpoints unverified” means the cited location still needs checking. In the Lean facts, `sorryAx` means the theorem depends on a placeholder proof. Inspect `build/project/root-axioms.log` in the run directory. A checked theorem assumes every hypothesis in its statement.
 
 ## Review
 
-To start release review, run `lean-exposition review RUN_ID --call-cap 40` if you approve 40 provider calls in total. If drafting and retries used 25, that leaves 15. Budget one initial citation call per uncached source edition and up to one retry per edition. The edition count is unknown at plan time. Empty and fully reused inventories cost zero verifier calls. A revision also needs a pre-freeze collateral review. One review command can collect a panel, adjudicate findings, revise the manuscript and start another round. Every live dispatch, including a legacy-workflow review or retry, requires an approved cap. Review pauses before a batch that exceeds the remaining allowance.
+The review cap covers all provider calls for the run, including drafting. Budget one initial citation call per uncached source edition and up to one retry per edition. The edition count is unknown at plan time. Empty and fully reused inventories cost zero verifier calls. A revision also needs a pre-freeze collateral review. One review command can collect a panel, adjudicate findings, revise the manuscript and start another round. Every live dispatch, including a legacy-workflow review or retry, requires an approved cap. Review pauses before a batch that exceeds the remaining allowance.
 
-A new plan allows three manuscript versions by default. Set `plan --max-rounds N` to choose the limit before review. On a release candidate, the full panel reviews the frozen manuscript. A failed collateral check holds the proposed revision before the next version freezes. At the limit, mathematical findings still require repair. Bring referred editorial choices to the owner.
+A new plan allows three manuscript versions by default. Set `plan --max-rounds N` to choose the limit before review. On a release candidate, the full panel reviews the frozen manuscript. A failed collateral check holds the proposed revision before the next version freezes. At the limit, stop with the saved disposition. A mathematical judgment can hold publication when a named check fails or an accepted adjudication identifies a contradiction. Cite the failed check and output or the accepted finding ID, quote the frozen manuscript and the Lean declaration it contradicts, and explain the discrepancy. An unsupported reader opinion belongs among the open questions. Bring referred editorial choices to the owner.
 
 If status reports a parked version, follow its evidence instructions. With an approved call cap, use `review RUN_ID --retry-evidence --call-cap N`. It keeps the manuscript digest and binds new evidence, a full release panel and a new disposition to it.
 
@@ -123,12 +98,7 @@ The [editor's guide](EDITOR.md#owner-rulings) gives the permitted decisions for 
 
 Run `lean-exposition export RUN_ID --dest DIR` for a local reading copy. Its README records the draft status and manuscript SHA-256. Use `--version 1`, for example, to read an earlier frozen draft.
 
-For distribution, inspect the text, credits, citations and reports in every included version. Check these for private paths, names and addresses. Export strips the adopted manuscript's local provenance path. Review `status RUN_ID` for the current ready version and digests. To publish a historical manuscript, adopt it in a current plan and complete its release review. When you approve sharing that exact review, record the decision yourself and export the bundle.
-
-```sh
-lean-exposition approve-release RUN_ID --version N --sha256 DIGEST --disposition-sha256 DISPOSITION_DIGEST
-lean-exposition export RUN_ID --purpose release --version N --sha256 DIGEST --dest DIR
-```
+To take a release copy, follow the terminal approval and export steps in [the example](../examples/triangular/README.md#7-approve-the-release-in-a-terminal). Export strips the adopted manuscript's local provenance path. To publish a historical manuscript, adopt it in a current plan and complete its release review.
 
 Approval can also record an output licence with `--output-license` and verified links with repeated `--public-url`. Use `--public-url mailto:editor@example.org` to approve that exact public contact.
 
@@ -158,4 +128,4 @@ If a stage pauses after a malformed reply, resume with the saved ID. Check SUMMA
 
 For a manual check or handoff, find the matching completed command in `review-history/events/` and take its `invocation` ID. Save a short note in `review-history/annotations/ID.md`. The next render includes it in NOTES.md. Keep confirmed owner decisions in the dated forms.
 
-For stage details see the [algorithm cards](../pipeline/ALGORITHM.md). For choosing roots, extending earlier papers, ruling on review findings and mixing reviewer families see the [editor's guide](EDITOR.md).
+For stage details see the [algorithm cards](../src/engine/ALGORITHM.md). For choosing roots, extending earlier papers, ruling on review findings and mixing reviewer families see the [editor's guide](EDITOR.md).

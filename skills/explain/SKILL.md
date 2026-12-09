@@ -3,6 +3,8 @@ name: explain
 description: Use when asked to explain or write up the proof of a Lean 4 theorem from a local Lake project, to compare which lemma to explain, to estimate a run's cost first, or to resume a saved exposition run.
 ---
 
+The example in [examples/triangular/](../../examples/triangular/README.md) walks through estimating and drafting `Example.tri_twice`.
+
 On resume, read the run's SUMMARY.md and NOTES.md first if present. Use the saved run ID and proceed to step 3. Resolve the launcher once per shell.
 
 ```sh
@@ -47,6 +49,6 @@ For a manual check or owner handoff the CLI could not observe, record it under t
 
 - Resume a malformed reply with the same run ID so the CLI can recover completed work.
 - Supply the pinned source paper with `--source-pdf` at review for page and theorem locators.
-- The draft estimate ends at credits. Release review has a separate quote. For the evidence behind a stage, read its [algorithm card](../../pipeline/ALGORITHM.md).
+- The draft estimate ends at credits. Release review has a separate quote. For the evidence behind a stage, read its [algorithm card](../../src/engine/ALGORITHM.md).
 
 Only the owner runs `approve-release` in their own terminal.
