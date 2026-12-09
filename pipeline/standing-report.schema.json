@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Lean exposition standing report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "root", "treatment", "searches", "accounts"],
+  "properties": {
+    "version": {"const": 1},
+    "root": {"$ref": "#/$defs/text"},
+    "treatment": {"enum": ["private study", "method example", "uncovered step"]},
+    "searches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["date", "query", "outcome"],
+        "properties": {
+          "date": {"type": "string", "format": "date"},
+          "query": {"$ref": "#/$defs/text"},
+          "outcome": {"enum": ["completed", "failed"]}
+        }
+      }
+    },
+    "accounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "author_or_system", "url", "scope", "extent", "access", "authorship"],
+        "properties": {
+          "title": {"$ref": "#/$defs/text"},
+          "author_or_system": {"$ref": "#/$defs/text"},
+          "url": {"$ref": "#/$defs/url"},
+          "scope": {"$ref": "#/$defs/text"},
+          "extent": {"enum": ["full", "partial"]},
+          "access": {"enum": ["public", "private"]},
+          "authorship": {"enum": ["human", "AI", "mixed", "unknown"]}
+        }
+      }
+    },
+    "approved_status": {
+      "description": "Owner-approved dated status of the larger mathematical claim",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["date", "statement", "evidence_url"],
+      "properties": {
+        "date": {"type": "string", "format": "date"},
+        "statement": {"$ref": "#/$defs/text"},
+        "evidence_url": {"$ref": "#/$defs/url"}
+      }
+    }
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1, "pattern": "\\S"},
+    "url": {"type": "string", "format": "uri", "pattern": "^https?://[^/\\s<>]+[^\\s<>]*$"}
+  }
+}

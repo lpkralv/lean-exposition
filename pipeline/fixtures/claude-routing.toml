@@ -1,0 +1,30 @@
+[levels]
+light = "routine"
+standard = "literature"
+deep = "analysis"
+intensive = "referee"
+
+[models.routine]
+backend = "claude"
+model = "example-medium"
+effort = "low"
+
+[models.literature]
+backend = "claude"
+model = "example-medium"
+effort = "medium"
+
+[models.analysis]
+backend = "claude"
+model = "example-medium"
+effort = "high"
+
+[models.referee]
+backend = "claude"
+model = "example-intensive"
+effort = "high"
+
+[panels]
+review = ["intensive", "deep"]
+gate = ["intensive", "deep"]
+grade = ["intensive", "deep"]

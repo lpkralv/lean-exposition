@@ -1,0 +1,5 @@
+name = "triangular"
+defaultTargets = ["Example"]
+
+[[lean_lib]]
+name = "Example"

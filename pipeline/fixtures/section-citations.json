@@ -1,0 +1,22 @@
+[
+  {
+    "checked": "The cited section gives the sum identity.",
+    "line": 295,
+    "passage": "[First, *Finite sums*, \u00a7II](https://example.org/first)",
+    "url": "https://example.org/first",
+    "quote": "A finite triangular sum has a closed form.",
+    "status": "VERIFIED",
+    "key": "First",
+    "result": "Section II"
+  },
+  {
+    "checked": "The cited section gives the sum identity.",
+    "line": 295,
+    "passage": "[Second, *Finite sums*, \u00a74.7.1](https://example.org/second)",
+    "url": "https://example.org/second",
+    "quote": "A finite triangular sum has a closed form.",
+    "status": "VERIFIED",
+    "key": "Second",
+    "result": "Section 4.7.1"
+  }
+]

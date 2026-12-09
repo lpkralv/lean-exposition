@@ -1,0 +1,47 @@
+[levels]
+light = "routine"
+standard = "literature"
+deep = "analysis"
+intensive = "referee"
+
+[models.routine]
+backend = "codex"
+model = "example-light"
+effort = "medium"
+
+[models.literature]
+backend = "codex"
+model = "example-standard"
+effort = "medium"
+
+[models.analysis]
+backend = "codex"
+model = "example-standard"
+effort = "high"
+
+[models.referee]
+backend = "codex"
+model = "example-deep"
+effort = "high"
+
+[models.independent]
+backend = "claude"
+model = "example-intensive"
+effort = "high"
+
+[models.senior_reader]
+backend = "claude"
+model = "example-intensive"
+effort = "high"
+
+[panels]
+review = ["intensive", "independent"]
+gate = ["intensive", "independent"]
+grade = ["intensive", "independent"]
+
+[release]
+adversarial = ["independent", "referee"]
+journal = ["independent", "referee"]
+cold_read = ["independent", "referee"]
+prose = ["referee"]
+senior = ["senior_reader"]

@@ -1,0 +1,5 @@
+name = "folded_cycles"
+defaultTargets = ["Example"]
+
+[[lean_lib]]
+name = "Example"

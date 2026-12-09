@@ -1,0 +1,30 @@
+[levels]
+light = "routine"
+standard = "literature"
+deep = "analysis"
+intensive = "referee"
+
+[models.routine]
+backend = "codex"
+model = "example-light"
+effort = "medium"
+
+[models.literature]
+backend = "codex"
+model = "example-standard"
+effort = "medium"
+
+[models.analysis]
+backend = "codex"
+model = "example-standard"
+effort = "high"
+
+[models.referee]
+backend = "codex"
+model = "example-deep"
+effort = "high"
+
+[panels]
+review = [{ entry = "intensive", label = "example-deep" }, { entry = "deep", label = "example-standard" }]
+gate = [{ entry = "intensive", label = "example-deep" }, { entry = "deep", label = "example-standard" }]
+grade = [{ entry = "intensive", label = "reader-a" }, { entry = "deep", label = "sol" }]

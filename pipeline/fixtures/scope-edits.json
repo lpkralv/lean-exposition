@@ -1,0 +1,88 @@
+{
+  "lines": {
+    "7": "A reader authored the draft. The companion fact check records that the checker elaborated the sum. [Fact check](../in/FACTCHECK.md)",
+    "142": "This is a finite sequence.",
+    "144": "The sequence is finite.",
+    "146": "Its sum exists.",
+    "218": "Set $t=s$ and $D=|a_sb_s|$. Applying the product bound in the other ordering gives",
+    "262": "| Circuit applications | A separate application outside the proof."
+  },
+  "proposals": {
+    "5": {
+      "id": "v1/adversarial-1/F8",
+      "old": "The companion fact check records that the checker elaborated the sum.",
+      "new": "The build records show the pinned sum compiled."
+    },
+    "6": {
+      "id": "v1/adversarial-1/F8",
+      "old": "[Fact check](../in/FACTCHECK.md)",
+      "new": "[Build log](evidence/build.log)"
+    },
+    "38": {
+      "id": "v1/prose-1/F4",
+      "old": "The sequence is finite.\n\nIts sum exists.",
+      "new": "The finite sum exists."
+    },
+    "44": {
+      "id": "v1/cold_read-1/F4",
+      "old": "$D=|a_sb_s|$",
+      "new": "$R=|a_sb_s|$"
+    },
+    "50": {
+      "id": "v1/adversarial-1/F1",
+      "old": "| Circuit applications |",
+      "new": "| External application |"
+    }
+  },
+  "rulings": {
+    "v1/adversarial-1/F1": {
+      "id": "v1/adversarial-1/F1",
+      "group": "v1/adversarial-1/F1",
+      "classification": "defect",
+      "decision": "accept",
+      "line": 262,
+      "quote": "A separate application outside the proof.",
+      "reason": "The example needs a more precise statement.",
+      "evidence": "The relevant passage is in the draft.",
+      "edit": "Clarify the referenced statement.",
+      "contested": false
+    },
+    "v1/adversarial-1/F8": {
+      "id": "v1/adversarial-1/F8",
+      "group": "v1/adversarial-1/F8",
+      "classification": "defect",
+      "decision": "accept",
+      "line": 7,
+      "quote": "The companion fact check records that the checker elaborated the sum",
+      "reason": "The example needs a more precise statement.",
+      "evidence": "The relevant passage is in the draft.",
+      "edit": "Clarify the referenced statement.",
+      "contested": false
+    },
+    "v1/cold_read-1/F4": {
+      "id": "v1/cold_read-1/F4",
+      "group": "v1/cold_read-1/F4",
+      "classification": "style",
+      "decision": "partly",
+      "line": 218,
+      "quote": "Set $t=s$ and $D=|a_sb_s|$",
+      "reason": "The example needs a more precise statement.",
+      "evidence": "The relevant passage is in the draft.",
+      "edit": "Clarify the referenced statement.",
+      "contested": false,
+      "quote_unmatched": true
+    },
+    "v1/prose-1/F4": {
+      "id": "v1/prose-1/F4",
+      "group": "v1/prose-1/F4",
+      "classification": "style",
+      "decision": "partly",
+      "line": 142,
+      "quote": "This is a finite sequence.",
+      "reason": "The example needs a more precise statement.",
+      "evidence": "The relevant passage is in the draft.",
+      "edit": "Clarify the referenced statement.",
+      "contested": false
+    }
+  }
+}

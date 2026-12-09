@@ -1,0 +1,17 @@
+{
+  "name": "lean-exposition-local",
+  "owner": {
+    "name": "lpkralv"
+  },
+  "plugins": [
+    {
+      "name": "lean-exposition",
+      "source": "./",
+      "description": "Explain, review and package a Lean 4 theorem's proof as a credited Markdown exposition.",
+      "repository": "https://github.com/lpkralv/lean-exposition"
+    }
+  ],
+  "metadata": {
+    "description": "Plan, review and package Lean theorem expositions."
+  }
+}

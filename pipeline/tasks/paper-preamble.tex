@@ -1,0 +1,55 @@
+\documentclass[11pt]{amsart}
+\usepackage[margin=1.1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\raggedbottom
+\setlength{\emergencystretch}{2em}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{array,booktabs,calc,longtable}
+\usepackage{xcolor}
+\usepackage[hyphens]{url}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+% Keep Pandoc's code spans intact and permit wrapping at identifier and path separators.
+\ExplSyntaxOn
+\tl_new:N \l__paper_code_tl
+\NewCommandCopy\papertexttt\texttt
+\RenewDocumentCommand \texttt { m }
+  {
+    \group_begin:
+    \tl_set:Nn \l__paper_code_tl {#1}
+    \tl_replace_all:Nnn \l__paper_code_tl {.} {.\allowbreak}
+    \tl_replace_all:Nnn \l__paper_code_tl {\_} {\_\allowbreak}
+    \tl_replace_all:Nnn \l__paper_code_tl {/} {/\allowbreak}
+    \tl_replace_all:Nnn \l__paper_code_tl {:} {:\allowbreak}
+    % Allow CamelCase boundaries when a separator alone leaves too wide a span.
+    \tl_map_inline:nn {ABCDEFGHIJKLMNOPQRSTUVWXYZ}
+      {\tl_replace_all:Nnn \l__paper_code_tl {##1} {\penalty200\relax ##1}}
+    \papertexttt{\tl_use:N \l__paper_code_tl}
+    \group_end:
+  }
+\ExplSyntaxOff
+
+\newcounter{none} % Pandoc longtables without captions
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}[proposition]{Theorem}
+\theoremstyle{remark}
+\newtheorem*{remarks}{Remarks}
+\newcommand{\lean}[1]{\texttt{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\newcommand{\aboutnotice}{%
+  \par\addvspace{1em}%
+  \begingroup\setlength{\fboxsep}{9pt}%
+  \noindent\fbox{\begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
+    \small
+    \textbf{About this document}\par\smallskip
+    % Replace this comment with the complete body from notice.tex.
+  \end{minipage}}%
+  \par\endgroup
+}
+\makeatletter
+\let\amssetabstract\@setabstract
+\renewcommand{\@setabstract}{\aboutnotice\amssetabstract}
+\makeatother

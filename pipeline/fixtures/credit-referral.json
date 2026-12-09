@@ -1,0 +1,78 @@
+{
+  "findings": {
+    "v2/adversarial-1/F9": {
+      "report": "adversarial-1/report.md",
+      "line": 117,
+      "observation": "[nonmathematical] Confirm the source for the credit.",
+      "manuscript_line": 15,
+      "quote": "A reader prepared the draft.",
+      "quote_unmatched": false
+    },
+    "v2/journal-1/F6": {
+      "report": "journal-1/report.md",
+      "line": 195,
+      "observation": "[nonmathematical] Confirm the source for the credit.",
+      "manuscript_line": 15,
+      "quote": "The first draft credits a contributor.",
+      "quote_unmatched": false
+    },
+    "v2/senior-1/F11": {
+      "report": "senior-1/report.md",
+      "line": 128,
+      "observation": "[nonmathematical] Confirm the source for the credit.",
+      "manuscript_line": 15,
+      "quote": "An editor initiated this project.",
+      "quote_unmatched": false
+    }
+  },
+  "rulings": [
+    {
+      "id": "v2/adversarial-1/F9",
+      "group": "v2/adversarial-1/F9",
+      "classification": "defect",
+      "decision": "owner-decision",
+      "reason": "The draft credits require a source.",
+      "evidence": "The draft contains a credit without documentation.",
+      "edit": "Cite the record supporting the credit.",
+      "contested": false,
+      "line": 15,
+      "quote": "A reader prepared the draft."
+    },
+    {
+      "id": "v2/journal-1/F6",
+      "group": "v2/adversarial-1/F9",
+      "classification": "defect",
+      "decision": "owner-decision",
+      "reason": "The draft credits require a source.",
+      "evidence": "The draft contains a credit without documentation.",
+      "edit": "Cite the record supporting the credit.",
+      "contested": false,
+      "line": 15,
+      "quote": "The first draft credits a contributor."
+    },
+    {
+      "id": "v2/senior-1/F11",
+      "group": "v2/adversarial-1/F9",
+      "classification": "imprecision",
+      "decision": "partly",
+      "reason": "The draft credits require a source.",
+      "evidence": "The draft contains a credit without documentation.",
+      "edit": "Cite the record supporting the credit.",
+      "contested": false,
+      "line": 15,
+      "quote": "An editor initiated this project."
+    },
+    {
+      "id": "adjudicator/missing-check-14",
+      "group": "v2/adversarial-1/F9",
+      "classification": "defect",
+      "decision": "accept",
+      "reason": "The draft credits require a source.",
+      "evidence": "The draft contains a credit without documentation.",
+      "edit": "Cite the record supporting the credit.",
+      "contested": false,
+      "line": 672,
+      "quote": "An invited reader reviewed the draft."
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "manuscript": "**Abstract.** For a price on binary entries, the test compares rank one. The next sentence describes a separate example.",
+  "edit": {
+    "id": "F1",
+    "old": "**Abstract.**",
+    "new": "**Abstract.** A triangular identity."
+  },
+  "ruling": {
+    "id": "F1",
+    "line": 1,
+    "quote": "For a price on binary entries, the test compares rank one.",
+    "decision": "accept",
+    "edit": "Open the abstract with a description of the identity.",
+    "classification": "style",
+    "group": "F1",
+    "reason": "State the purpose.",
+    "evidence": "Draft introduction.",
+    "contested": false
+  }
+}

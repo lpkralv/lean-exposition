@@ -1,0 +1,6 @@
+Read-only review. Do not modify files. Put the report in your final message. Read only files in {{folder}}, plus .lean files under {{archive_path}} cited in supply.json or scope.json (read-only, to check claims).
+
+{{assembly_in}} is a blind exposition of the Lean root {{root}}. It contains a "Scope" paragraph on how later code uses the root and a new paragraph "Where the hypothesis comes from". scope.json records the consumers and scope-levels.json records how far the trace followed them. supply.json records the declarations that supply the root's hypothesis, and levels.json records how far the trace followed their dependencies. key-insights.md is the hidden answer key (insights from the author's write-up).
+1. Against {{assembly_in}}, grade only these key insights: {{key_names}}. Mark each captured / buried / missed / wrong, with line and quote. Say what of each insight is present and what is absent.
+2. Check every sentence of the new paragraph against supply.json and the cited Lean lines: correct, imprecise (say how), or wrong. Flag anything that reads as drawn from a write-up rather than the Lean.
+3. Does the new paragraph help an expert see how the archive establishes the hypothesis? Under 900 words.
