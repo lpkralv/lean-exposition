@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from test_portable_cli import TOOL
-from test_release_review import plan_review_run
+from test_release_review import paper_conventions, plan_review_run
 
 
 @pytest.fixture(autouse=True)
@@ -231,19 +231,30 @@ def test_pending_credits(decision):
     assert any("credits" in b.lower() for b in read()["blockers"])
 
 
-def test_zsh_form_and_routing():
-    block = re.findall(r"```sh\n(.*?)```",(TOOL/"skills/explain/SKILL.md").read_text(),re.S)[1]
-    result = subprocess.check_output(["zsh","-ec", 'LX=printargs; printargs() { print -rl -- "$@"; }; root=Foo; form="owner file"; profile=mixed; '+block], text=True)
-    assert result.splitlines() == ["plan","--project",".","--root","Foo","--owner-decisions","owner file","--profile","mixed"]
+def test_zsh_form_and_routing(tmp_path, monkeypatch):
+    skill = (TOOL / "skills/explain/SKILL.md").read_text()
+    setup, plan, *_ = re.findall(r"```sh\n(.*?)```", skill, re.S)
+    launcher = tmp_path / "lean-exposition"
+    launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    for key in ("models", "no_accept", "front_matter"):
+        monkeypatch.delenv(key, raising=False)
+    inputs = 'root=Foo\nform="owner file"\nprofile=mixed\nbackend=codex\nstate_dir="custom state"\n'
+    result = subprocess.check_output(["zsh", "-ec", setup + inputs + plan], text=True)
+    assert result.splitlines() == ["--state-dir", "custom state", "plan", "--project", ".", "--root", "Foo",
+                                  "--owner-decisions", "owner file", "--profile", "mixed", "--backend", "codex"]
 
 
-def test_release_quote(capsys):
+@pytest.mark.parametrize(("cap_required", "label"), [(False, "unlimited"), (True, "approval required")])
+def test_release_quote(capsys, cap_required, label):
     from estimate import show_estimate_summary
     show_estimate_summary(dict(calls=(1,2),seconds=(1,2),input_tokens=(1,2),output_tokens=(1,2),
-                          call_cap=None,time_cap=None,profile="mixed",prior_attempts=0,unknown_usage_attempts=0,release_first_round={"proof":2}))
+                          call_cap=None,call_cap_required=cap_required,time_cap=None,profile="mixed",prior_attempts=0,
+                          unknown_usage_attempts=0,release_first_round={"proof":2}))
     quote = capsys.readouterr().out.lower()
     assert "edition" in quote and "collateral" in quote
-    assert "call cap: approval required" in quote
+    assert f"call cap: {label}" in quote
 
 
 def test_codex_read_boundary(tmp_path):
@@ -276,11 +287,11 @@ def test_generation_editorial_binding(tmp_path):
 
 
 def test_retry_qualification_agrees_with_summary(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, legacy=False,
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, legacy=False,
                                plan_options=("--call-cap", "60"))
     monkeypatch.setenv("NO_FINDINGS", "1")
     draft = tmp_path / "paper.md"
-    draft.write_text("The new summand completes the step.\nExternal application unverified by this build.\n\n## About this document\nSeminar notes.\n")
+    draft.write_text(paper_conventions("The new summand completes the step.\nExternal application unverified by this build.\n\n## About this document\nSeminar notes.\n"))
     for program in (tmp_path / "bin").iterdir():
         code = program.read_text().replace('if "Adversarial mathematical review" in task:\n    result =',
              '''if os.getenv("QUALIFY") and cold:
@@ -329,13 +340,14 @@ def test_proof_assessment_requires_a_passage():
     assert reader_hold(assessment.format(manuscript), "adversarial", manuscript) is None
 
 
-def test_adverse_proof_requires_numbered_objection():
-    from release_review import reader_hold
+def test_adverse_proof_without_numbered_findings_retains_the_objection():
+    from release_review import reader_hold, unlisted_reader_prose
     passage = "Summing the recurrence cancels all the internal terms."
     body = ("PROOF HAS A FIXABLE GAP\nRecommendation: accept\n"
             "Central proof step: The cancellation follows by telescoping the recurrence.\n"
             f"Passage: {passage}\nNO FINDINGS")
-    assert reader_hold(body, "adversarial", passage)
+    assert reader_hold(body, "adversarial", passage) is None
+    assert unlisted_reader_prose(body, "adversarial", []) == body
 
 
 def test_reader_can_quote_an_adverse_word():
@@ -433,7 +445,7 @@ def test_drafted_gate_objection_survives_clean_release_panel(tmp_path, monkeypat
 
 @pytest.mark.parametrize("lean_quote", ["2 * tri n = n * (n + 1)", "2 * tri n = n * n"])
 def test_capped_math_finding_cites_frozen_declaration(tmp_path, monkeypatch, lean_quote):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, legacy=False,
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, legacy=False,
                                plan_options=("--max-rounds", "1"))
     for program in (tmp_path / "bin").iterdir():
         source = program.read_text().replace('reason="Missing induction index."',
@@ -441,7 +453,7 @@ def test_capped_math_finding_cites_frozen_declaration(tmp_path, monkeypatch, lea
             'reason="The claimed square omits the successor factor."')
         program.write_text(source)
     paper = tmp_path / "draft.md"
-    paper.write_text("The new summand gives twice the sum as n squared.\n\n## About this document\nSeminar notes.\n")
+    paper.write_text(paper_conventions("The new summand gives twice the sum as n squared.\n\n## About this document\nSeminar notes.\n"))
     cli("review", run.name, "--manuscript", paper, "--call-cap", "30",
         EXTRA_MATH="1", LEAN_QUOTE=lean_quote)
     record = json.loads((run / "release-review/current.json").read_bytes())

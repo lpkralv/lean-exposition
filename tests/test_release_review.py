@@ -14,6 +14,24 @@ import pytest
 
 from test_portable_cli import FIXTURE, TOOL, invoke, planned, template_models
 
+def test_required_exposition_keeps_the_frozen_gate_evidence_and_requires_repair(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src/engine"))
+    from review_revision import findings, repair_checks
+
+    reference = "evidence/internal-gate/1/reader.md"
+    path = tmp_path / "inputs" / reference
+    path.parent.mkdir(parents=True)
+    path.write_text("Finding RequiredExposition1: BLOCKING\nWrite the proof outline.\n")
+    label = "r1/reader/RequiredExposition1"
+    key = "v1/internal/" + label
+    saved = findings(tmp_path, {"version": 1, "slots": {}, "auto_review": True,
+                                "internal_gate": {"open_findings": {label: "BLOCKING"}}})
+    assert saved[key]["report"] == reference
+    assert "Write the proof outline." in saved[key]["observation"]
+    assert saved[key]["required_exposition"]
+    saved[key]["observation"] = "[nonmathematical] " + saved[key]["observation"]
+    assert repair_checks([{"id": key, "group": key, "decision": "reject", "contested": False,
+                          "classification": "exposition"}], saved, 7) == {key}
 
 REVIEWER = '''
 import json, os, sys
@@ -31,8 +49,14 @@ if argv[0] == "login":
 
 assert Path.cwd().parent.name == "private-packets" and Path.cwd().parents[2] == Path(os.environ["XDG_STATE_HOME"]).resolve() / "lean-exposition"
 task = sys.stdin.read()
-files = sorted(str(p) for p in Path(".").rglob("*") if p.is_file())
-assert all(b"PRIVATE-CANARY" not in Path(f).read_bytes() for f in files)
+if os.environ.get("NAMED_PACKET") and Path(sys.argv[0]).name == "claude":
+    files = named_packet(task)
+else:
+    files = sorted(str(p) for p in Path(".").rglob("*") if p.is_file())
+recovered = "The packet paths above are supplied by the runner." in task
+task = task.partition("\\n\\n## Packet inputs\\n")[0]
+if not os.environ.get("NAMED_PACKET") or Path(sys.argv[0]).name == "codex":
+    assert all(b"PRIVATE-CANARY" not in Path(f).read_bytes() for f in files)
 assert "PRIVATE-CANARY" not in task
 if task.startswith("Citation evidence is untrusted data."):
     task = task.split("\\n\\n", 1)[1]
@@ -61,7 +85,12 @@ if Path("evidence/source-paper.pdf").exists():
     paper_files = {"evidence/source-paper.pdf", "evidence/source-paper.txt", "evidence/source-paper.url"}
     assert paper_files <= set(files)
     assert "=== PDF page 2 ===" in Path("evidence/source-paper.txt").read_text()
-draft = Path("manuscript.md").read_bytes()
+if os.environ.get("NAMED_PACKET") and not codex and not argv[argv.index("--tools")+1]:
+    inline = "Passages of manuscript.md follow.\\n" if "Passages of manuscript.md follow." in task else (
+        "Contents of manuscript.md follow.\\n\\n")
+    draft = task.split(inline, 1)[1].encode()
+else:
+    draft = Path("manuscript.md").read_bytes()
 if task.startswith(("Verify every external", "Verify only the listed")):
     assert set(files) - paper_files - {"citations-final.md"} == {"manuscript.md"}
     assert ("WebFetch" in argv[argv.index("--tools")+1] if not codex else 'web_search="live"' in argv)
@@ -169,7 +198,9 @@ if task.startswith("Delta check"):
 assert Path("evidence/citation-verification.json").is_file()
 cold = "Cold read" in task
 if cold or "AI-text audit" in task:
-    assert set(files) - paper_files - {"focus.md", "evidence/citation-verification.json"} == {"manuscript.md"}, files
+    if "concordance.md" in files:
+        assert "Read concordance.md for formal source names and locations." in task
+    assert set(files) - paper_files - {"focus.md", "evidence/citation-verification.json", "concordance.md"} == {"manuscript.md"}, files
     assert task.endswith(draft.decode())
 else:
     assert "evidence/source/Example/Basic.lean" in files
@@ -185,12 +216,14 @@ if codex:
     assert any('":root"="deny"' in a and '":workspace_roots"="read"' in a for a in argv)
 else:
     assert "--restricted" in argv and "--safe-mode" in argv and "--strict-mcp-config" in argv
-    assert argv[argv.index("--tools")+1] == ("" if (cold or "AI-text audit" in task) and not paper_files else "Read")
+    assert argv[argv.index("--tools")+1] == ("" if (cold or "AI-text audit" in task) and not paper_files and "concordance.md" not in files else "Read")
 first = "frozen draft v1 " in task
 with Path(os.environ["TRACE"] + ("" if first else "-later")).open("a") as stream:
     stream.write(json.dumps([codex, task, files, str(Path.cwd()), draft.hex()])+"\\n")
 if "Senior release review" in task and os.environ.get("MISS_SENIOR"):
     reply("")
+if codex and "Adversarial mathematical review" in task and os.environ.get("NO_PROOF_VERDICT"):
+    reply("Lemma 2 is not true.")
 if cold and codex and os.environ.get("FAIL_COLD"):
     sys.exit(9)
 result = "F1: Name the index of the new summand in line 3."
@@ -230,7 +263,7 @@ reply(result)
 def approve_in_terminal(run, directory, *, entered=None, expected=0):
     record = json.loads((directory / "owner-approval.json").read_bytes())
     digest = hashlib.sha256((directory / "disposition.json").read_bytes()).hexdigest()
-    args = [TOOL / "bin/lean-exposition", "approve-release", run.name, "--state-dir", run.parent,
+    args = [TOOL / "scripts/lean-exposition", "approve-release", run.name, "--state-dir", run.parent,
             "--version", str(record["version"]), "--sha256", record["manuscript_sha256"],
             "--disposition-sha256", digest]
     env = {k: v for k, v in os.environ.items() if k not in ("CODEX_THREAD_ID", "CLAUDECODE", "LEAN_EXPOSITION_AGENT")}
@@ -242,12 +275,22 @@ def approve_in_terminal(run, directory, *, entered=None, expected=0):
             stdout, stderr = proc.communicate(timeout=60)
             assert proc.returncode == expected, (stdout, stderr)
             assert digest[:12].encode() in stdout
+        return stdout.decode()
     finally:
         os.close(master)
         os.close(slave)
 
 
-def plan_review_run(tmp_path, monkeypatch, *, placeholder=False, mixed_external=False, extra_import=False, codex_literature=False, workflow=False, decisions=None, legacy=True, plan_options=()):
+CITATION_NOTICE = ("A sentence that cites a source reports that work and is outside the formal check. "
+                   "Examples, illustrations and motivation are informal and unmarked.")
+CHECKING_NOTE = "As explained in Notation, reports of other work are outside the formal check."
+
+
+def paper_conventions(text):
+    return text + f"\n## Notation\n\n{CITATION_NOTICE}\n\n## Sources and checking\n\n{CHECKING_NOTE}\n"
+
+
+def plan_review_run(tmp_path, monkeypatch, *, placeholder=False, mixed_external=False, extra_import=False, codex_literature=False, workflow=False, decisions=None, legacy=True, plan_options=(), layout=False, sections_per_example=None):
     project = tmp_path / "Lean project"
     shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns(".lake"))
     if extra_import:
@@ -291,7 +334,7 @@ prose = ["second"]
     monkeypatch.setenv("TRACE", str(trace))
 
     def cli(*args, **kw):
-        return invoke(TOOL / "bin/lean-exposition", project, tmp_path / "state", *args, **kw)
+        return invoke(TOOL / "scripts/lean-exposition", project, tmp_path / "state", *args, **kw)
 
     selection = ["--models", models]
     if mixed_external:
@@ -311,7 +354,12 @@ prose = ["second"]
     if workflow:
         for feature in workflow if isinstance(workflow, tuple) else (workflow,):
             selection.extend(["--review-workflow", "review-history" if feature is True else feature])
+    if not layout:
+        selection.append("--skip-layout")
     run = planned(cli("plan", "--root", "tri_twice", *selection, *plan_options, "--audience", "a graduate seminar"))
+    if sections_per_example is not None:
+        with (run / "target.toml").open("a") as target:
+            target.write(f"\n[layout]\nsections_per_example = {sections_per_example}\n")
     return cli, run
 
 
@@ -419,6 +467,134 @@ def test_release_packets_failure_and_resume(tmp_path, monkeypatch):
     frozen.write_text("substituted")
     assert "Changed frozen input: manuscript.md" in cli("review", run.name, check=False).stderr
     assert len(trace.read_text().splitlines()) == 8
+
+
+def test_concordance_frozen_checked_and_exported_with_clean_prose(tmp_path, monkeypatch):
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, legacy=False, plan_options=("--call-cap", "150"))
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Triangular sums\n\nEach summand occurs twice.\n\n## About this document\n\nSeminar notes.\n"))
+    side = draft.with_name("concordance.md")
+    payload = b"| Result | Source |\n| --- | --- |\n| Triangular sums | `Example.tri_twice` and Example/Basic.lean:1 |\n"
+    side.write_bytes(payload)
+    monkeypatch.setenv("EXTERNAL_REVIEW", "1")
+    cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1")
+    root = run / "release-review"
+    directory = root / "v1"
+    state = json.loads((directory / "round.json").read_bytes())
+    assert state["concordance"] == "concordance.md"
+    assert state["hashes"]["concordance.md"] == hashlib.sha256(payload).hexdigest()
+    assert (directory / "inputs/concordance.md").read_bytes() == payload
+    ledger = json.loads((directory / "inputs/evidence/citation-verification.json").read_bytes())
+    checked = ledger["concordance"]
+    assert checked["findings"] == []
+    assert [(row["line"], row["reference"]) for row in checked["internal"]] == [
+        (3, "`Example.tri_twice`"), (3, "Example/Basic.lean:1")]
+    assert not ledger["internal"]
+    current = json.loads((root / "current.json").read_bytes())
+    assert not any("formal-language" in reason for reason in current["blockers"])
+    bundle = tmp_path / "bundle"
+    side.write_text("Changed after freeze.\n")
+    cli("export", run.name, "--dest", bundle)
+    assert (bundle / "concordance.md").read_bytes() == payload
+    assert b"concordance" not in (bundle / "exposition.md").read_bytes().lower()
+
+
+def test_concordance_location_diagnostics_stay_out_of_paper_repairs(tmp_path, monkeypatch):
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, legacy=False, plan_options=("--call-cap", "150"))
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Sums\n\nEach summand occurs twice.\n\n## About this document\n\nSeminar notes.\n"))
+    bad = "Example/Basic.lean:99999\nMissing.lean:1\n"
+    side = draft.with_name("concordance.md")
+    side.write_text(bad)
+    monkeypatch.setenv("EXTERNAL_REVIEW", "1")
+    cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1")
+    root = run / "release-review"
+    current = root / "current.json"
+    ready = json.loads(current.read_bytes())
+    assert ready["status"] == "ready for owner"
+    assert ready["blockers"] == []
+    assert {row["id"] for row in ready["operational"]} == {"v1/concordance/1:1", "v1/concordance/2:1"}
+    assert "Invalid frozen Lean line: Example/Basic.lean:99999" in (run / "ISSUES.md").read_text()
+    from review_revision import reviewed_gate_holds
+    assert reviewed_gate_holds(root, ready) == []
+    assert (root / "v1/inputs/concordance.md").read_text() == bad
+    side.write_text("Example/Basic.lean:1\n")
+    cli("review", run.name, "--revision", draft, NO_FINDINGS="1")
+    assert (root / "v2/inputs/manuscript.md").read_bytes() == draft.read_bytes()
+    assert (root / "v2/inputs/concordance.md").read_text() == "Example/Basic.lean:1\n"
+    assert json.loads((root / "v2/round.json").read_bytes())["hashes"]["concordance.md"] == hashlib.sha256(side.read_bytes()).hexdigest()
+
+
+def test_review_reports_unsupplied_concordance(tmp_path, monkeypatch):
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, legacy=False, plan_options=("--call-cap", "150"))
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Sums\n\nEach summand occurs twice.\n\n## About this document\n\nSeminar notes.\n"))
+    monkeypatch.setenv("EXTERNAL_REVIEW", "1")
+    result = cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1")
+    assert "WARNING: No concordance.md supplied beside" in result.stdout
+    state = json.loads((run / "release-review/v1/round.json").read_bytes())
+    assert "concordance" in state and state["concordance"] is None
+    assert "concordance.md" not in state["hashes"]
+
+
+def test_current_manual_review_keeps_unreadable_adjudication_open(tmp_path, monkeypatch):
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, legacy=False)
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Sums\n\nEach summand occurs twice.\n\n## About this document\n\nSeminar notes.\n"))
+    monkeypatch.setenv("EXTERNAL_REVIEW", "1")
+    cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1", BAD_ADJUDICATION="1")
+    root = run / "release-review"
+    record = json.loads((root / "current.json").read_text())
+    assert record["status"] == "held"
+    assert any("Adjudication unreadable" in blocker for blocker in record["blockers"])
+    result = json.loads((root / "v1/adjudicate/result.json").read_text())
+    assert [row["decision"] for row in result["result"]] == ["held"]
+    assert "Unreadable adjudication" in (run / "ISSUES.md").read_text()
+
+
+def test_current_manual_review_finishes_with_an_unreadable_reader(tmp_path, monkeypatch):
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, legacy=False)
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Sums\n\nThe new summand occurs twice.\n\n## About this document\n\nSeminar notes.\n"))
+    monkeypatch.setenv("EXTERNAL_REVIEW", "1")
+    cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1", NO_PROOF_VERDICT="1")
+    root = run / "release-review"
+    current = json.loads((root / "current.json").read_text())
+    assert current["status"] == "held"
+    assert current["checks_complete"] is False
+    assert {row["category"] for row in current["obligations"]} == {"unknown"}
+    rows = json.loads((root / "v1/findings.json").read_text())
+    assert rows["v1/adversarial-2/unreadable-reply"]["observation"] == "Lemma 2 is not true."
+    assert "reader reply unreadable; gate not passed" in (run / "ISSUES.md").read_text()
+
+
+@pytest.mark.parametrize("sibling_at_adoption", [False, True])
+def test_legacy_frozen_appendix_survives_review_resume(tmp_path, monkeypatch, sibling_at_adoption):
+    cli, run = plan_review_run(tmp_path, monkeypatch)
+    plan = run / "plan.json"
+    old_plan = json.loads(plan.read_bytes())
+    del old_plan["concordance"], old_plan["release_layout"]
+    plan.write_text(json.dumps(old_plan))
+    draft = tmp_path / "paper.md"
+    original = (b"# Triangular sums\n\nEach summand occurs twice.\n\n## About this document\n\nSeminar.\n"
+                b"\n## Appendix: concordance\n\n`Example.tri_twice`\n")
+    draft.write_bytes(original)
+    sibling = draft.with_name("concordance.md")
+    if sibling_at_adoption:
+        sibling.write_text("`Example.tri_twice`\n")
+    monkeypatch.setenv("EXTERNAL_REVIEW", "1")
+    cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1")
+    directory = run / "release-review/v1"
+    state = json.loads((directory / "round.json").read_bytes())
+    sibling.write_text("`Example.tri_twice`\n")
+    cli("review", run.name, "--revision", draft, NO_FINDINGS="1")
+    assert not directory.with_name("v2").exists()
+    assert (directory / "inputs/manuscript.md").read_bytes() == original
+    resumed = json.loads((directory / "round.json").read_bytes())
+    assert resumed["hashes"] == state["hashes"]
+    assert resumed["manuscript_sha256"] == hashlib.sha256(original).hexdigest()
+    assert not (directory / "inputs/concordance.md").exists()
+    assert "concordance" not in state and state["concordance_supplied"] is False
 
 
 def test_package_reading_copy_and_reviewed_release(tmp_path, monkeypatch):
@@ -530,7 +706,7 @@ def test_checked_release_holds_frozen_placeholder_and_blocks_old_approval(tmp_pa
     ("Here is a short introduction.", "Here is a short introduction.", "Here is a brief introduction.", None, "prose", None),
 ], ids=["governed-list", "table-inequality", "displayed-hypothesis", "harmless-prose"])
 def test_release_requires_per_edit_verdict(tmp_path, monkeypatch, context, old, new, correction, label, reason):
-    cli, run = plan_review_run(tmp_path, monkeypatch)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0)
     cli("run", run.name)
     draft = run / "jobs/Example.tri_twice-credits/assembled.md"
     draft.write_bytes(draft.read_bytes() + f"\n\n{context}\n".encode())
@@ -628,7 +804,7 @@ def test_adjacent_changed_blocks_get_individual_verdicts(tmp_path, monkeypatch):
     assert edit_blockers(edits, {"claim_edits": claims}, {"claim_verdicts": verdicts})
 
 def test_external_mixed_review_and_senior_resume(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     roots = ["Example.tri_twice", "Example.tri_at_zero"]
     assert json.loads((run / "plan.json").read_bytes())["roots"] == roots
     coverage = json.loads((run / "build/coverage.json").read_bytes())
@@ -697,7 +873,7 @@ def test_external_mixed_review_and_senior_resume(tmp_path, monkeypatch):
 
 
 def test_external_revision_new_focus_and_secondary_root_hold(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, placeholder=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, placeholder=True)
     draft = tmp_path / "paper.md"
     draft.write_text("The new summand completes the step.\n\n## About this document\nSeminar notes.\n")
     cli("review", run.name, "--manuscript", draft)
@@ -719,7 +895,7 @@ def test_external_revision_new_focus_and_secondary_root_hold(tmp_path, monkeypat
 
 @pytest.mark.parametrize("finish_missing", [False, True, "legacy"])
 def test_resume_before_reader_validation_update(tmp_path, monkeypatch, finish_missing):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     draft = tmp_path / "paper.md"
     draft.write_text("Paper A\n\n## About this document\nSeminar notes.\n")
     failed = cli("review", run.name, "--manuscript", draft, MISS_SENIOR="1", check=False)
@@ -754,7 +930,7 @@ def test_resume_before_reader_validation_update(tmp_path, monkeypatch, finish_mi
 
 
 def test_resume_restored_manuscript_rereads_stale_slots(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     draft = tmp_path / "paper.md"
     draft.write_text("Paper A\n\n## About this document\nSeminar notes.\n")
     failed = cli("review", run.name, "--manuscript", draft, MISS_SENIOR="1", check=False)
@@ -822,7 +998,7 @@ def test_missing_credits_rejected_before_review(tmp_path, monkeypatch):
 
 
 def test_adopt_with_generated_credits(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     paper = tmp_path / "paper.md"
     original = b"# Seminar notes\r\nThe new summand completes the step."
     paper.write_bytes(original)
@@ -876,11 +1052,12 @@ def test_adopt_with_generated_credits(tmp_path, monkeypatch):
 
 
 def test_adopt_and_export_about_subsection(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
     credits = (b"   ## About this document ###  \r\n\r\n### Scope and credits\r\n"
                b"Written for a graduate seminar.\r\n")
     draft = tmp_path / "paper.md"
-    draft.write_bytes(b"# Paper\r\n" + credits + b"## Appendix\r\nOther material.\r\n")
+    draft.write_bytes(b"# Paper\r\n" + credits + b"## Appendix\r\nOther material.\r\n"
+                      + paper_conventions("").replace("\n", "\r\n").encode())
 
     cli("review", run.name, "--manuscript", draft, "--generate-credits", NO_FINDINGS="1")
     first = run / "release-review/v1"
@@ -893,11 +1070,11 @@ def test_adopt_and_export_about_subsection(tmp_path, monkeypatch):
 
 
 def test_export_preserves_indented_attribution_section(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
     credits = (b"## About this document\nSeminar notes.\n"
                b"  ## Scope and credits\nPrepared by the seminar organizers.\n")
     draft = tmp_path / "paper.md"
-    draft.write_bytes(credits + b"   ## Appendix\nOther material.\n")
+    draft.write_bytes(credits + b"   ## Appendix\nOther material.\n" + paper_conventions("").encode())
     cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1")
     owner = run / "release-review/v1/owner-approval.json"
     approve_in_terminal(run, owner.parent)
@@ -916,12 +1093,13 @@ def test_adoption_rejects_heading_only_about_body(tmp_path, monkeypatch):
 
 
 def test_external_credits_heading_across_versions(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
     draft = tmp_path / "paper.md"
     heading = "Verification and provenance (α)"
     credits = f"## {heading}\r\n\r\n### Authors\r\nSeminar editors.  \r\n".encode()
     appendix = b"## Prior accounts\r\nOther material.\r\n"
-    draft.write_bytes(b"# Paper\r\n" + credits + appendix)
+    draft.write_bytes(b"# Paper\r\n" + credits + appendix
+                      + paper_conventions("").replace("\n", "\r\n").encode())
 
     missing = cli("review", run.name, "--manuscript", draft, "--credits-heading", "Sources", check=False)
     assert missing.returncode and "nonempty '## Sources' section" in missing.stderr
@@ -937,7 +1115,8 @@ def test_external_credits_heading_across_versions(tmp_path, monkeypatch):
                 heading = "Sources"
                 args = ["--credits-heading", heading]
             credits = f"## {heading}\r\n\r\nPrepared by the editors of edition {version}.  \r\n".encode()
-            draft.write_bytes(b"# Paper\r\n" + credits + appendix)
+            draft.write_bytes(b"# Paper\r\n" + credits + appendix
+                      + paper_conventions("").replace("\n", "\r\n").encode())
             cli("review", run.name, "--revision", draft, *args, NO_FINDINGS="1")
         directory = history / f"v{version}"
         assert json.loads((directory / "round.json").read_bytes())["credits_heading"] == heading
@@ -955,7 +1134,7 @@ def test_external_credits_heading_across_versions(tmp_path, monkeypatch):
     ("truncated", "NO FINDINGS", "requires an original findings list"),
 ])
 def test_review_repairs_only_findings_after_budget_pause(tmp_path, monkeypatch, original, reply, error):
-    cli, run = plan_review_run(tmp_path, monkeypatch, extra_import=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, extra_import=True)
     monkeypatch.setenv("EXTERNAL_REVIEW", "1")
     draft = tmp_path / "paper.md"
     draft.write_text("See Example/Background.lean for the setting.\n\n## About this document\nSeminar notes.\n")
@@ -1069,7 +1248,7 @@ def test_fenced_json_in_math_prose(monkeypatch):
 
 
 def test_fence_allows_prose_that_names_a_field(monkeypatch):
-    # Job 14 poincare scope-check-retry: a valid fence followed by "Why each verdict:" prose.
+    # Scope check retry with a valid fence followed by "Why each verdict:" prose.
     monkeypatch.syspath_prepend(str(TOOL / "src/engine"))
     from model_json import parse_model_json
 
@@ -1131,7 +1310,7 @@ def test_collect_markdown_reader_report(tmp_path, monkeypatch, verdict, ending, 
 
 @pytest.mark.parametrize("codex", [False, True])
 def test_citation_evidence_precedes_panel_and_tracks_revision(tmp_path, monkeypatch, codex):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=not codex, codex_literature=codex)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=not codex, codex_literature=codex)
     monkeypatch.setenv("EXTERNAL_REVIEW", "1")
     root = run / "release-review"
     manuscript = tmp_path / "paper.md"
@@ -1177,7 +1356,7 @@ def test_citation_evidence_precedes_panel_and_tracks_revision(tmp_path, monkeypa
 
 
 def test_reviser_rejects_unbound_and_ambiguous_edits(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     draft = tmp_path / "paper.md"
     draft.write_text("The new summand. One sum. One sum.\n\n## About this document\nSeminar.\nDOI 10.1234/abcd.\n")
     known = "v1/adversarial-1/F1"
@@ -1223,23 +1402,24 @@ def test_reviser_rejects_unbound_and_ambiguous_edits(tmp_path, monkeypatch):
 
 
 def test_owner_decisions_and_qualified_export(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, legacy=False, plan_options=("--call-cap","100"))
     draft = tmp_path / "paper.md"
-    draft.write_text("The new summand. Companion privately circulated. External application unverified by this build.\n\n## About this document\nSeminar.\n")
+    draft.write_text(paper_conventions("The new summand. Companion privately circulated. External application unverified by this build.\n\n## About this document\nGraduate seminar notes.\n"))
     root = run / "release-review"
     cli("review", run.name, "--manuscript", draft, OWNER_CASE="companion")
     prior = (root / "v1/disposition.json").read_bytes()
     prior_digest = hashlib.sha256(prior).hexdigest()
     archive = root / f"v1/disposition.pre-owner-{prior_digest}.json"
     current = json.loads((root / "current.json").read_bytes())
-    assert current["status"] == "held" and len(current["blockers"]) == 2
+    assert current["status"] == "held" and len(current["blockers"]) == 1
+    companion, = [v for v in current["issues"].values() if v["state"] == "open"]
+    assert companion["ids"] == ["v1/journal-1/F1", "v1/journal-2/F1"]
     assert current["qualifications"] == [
         f"v1/cold_read-{i}/F1: External application unverified by this build." for i in (1, 2)]
     file = tmp_path / "owner.yaml"
     file.write_text("owner: Morgan\nentries:\n"
                     "  - id: v1/journal-1/F1\n    decision: accept-as-qualification\n"
-                    "    reason: Companion unavailable.\n    quote: Companion privately circulated.\n"
-                    "  - id: v1/journal-2/F1\n    decision: reject\n    reason: Attribution is explicit.\n")
+                    "    reason: Companion unavailable.\n    quote: Companion privately circulated.\n")
     import yaml
     payload = yaml.safe_load(file.read_text())
     form = tmp_path / "bound.json"
@@ -1277,6 +1457,10 @@ def test_owner_decisions_and_qualified_export(tmp_path, monkeypatch):
     cli(*export)
     readme = (bundle / "README.md").read_text()
     assert "Companion privately circulated." in readme and "External application unverified by this build." in readme
+    assert ready["layout"] == {"status": "skipped", "flag": "--skip-layout"}
+    build_record = json.loads((bundle / "BUILD-RECORD.json").read_bytes())
+    assert build_record["layout"] == ready["layout"]
+    assert build_record["manuscript_sha256"] == ready["manuscript_sha256"]
     archive.chmod(0o600)
     archive.write_bytes(prior + b"\n")
     refused = cli("status", run.name, check=False)
@@ -1286,7 +1470,8 @@ def test_owner_decisions_and_qualified_export(tmp_path, monkeypatch):
     draft.write_bytes(draft.read_bytes() + b"More context.\n")
     cli("review", run.name, "--revision", draft)
     held = json.loads((root / "current.json").read_bytes())
-    assert any("Delta requires the current qualification" in b for b in held["blockers"])
+    assert held["status"] == "ready for owner"
+    assert sorted(held["qualifications"]) == sorted(ready["qualifications"])
     draft.write_bytes(draft.read_bytes() + b"Another revision.\n")
     qualifications = dict(q.split(": ", 1) for q in ready["qualifications"])
     cli("review", run.name, "--revision", draft, DELTA_QUALIFICATIONS=json.dumps(qualifications))
@@ -1303,7 +1488,7 @@ def test_owner_cannot_waive_mathematics(tmp_path, monkeypatch, plan_decisions):
     if plan_decisions:
         decisions = tmp_path / "form.json"
         decisions.write_text('{"schema":1,"series":[],"papers":{}}')
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, decisions=decisions)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, decisions=decisions)
     draft = tmp_path / "paper.md"
     draft.write_text("The new summand. External application unverified by this build.\n\n## About this document\nSeminar.\n")
     cli("review", run.name, "--manuscript", draft, OWNER_CASE="math", REVISION_EDITS=json.dumps([
@@ -1329,7 +1514,7 @@ def test_owner_cannot_waive_mathematics(tmp_path, monkeypatch, plan_decisions):
 
 @pytest.mark.parametrize("decision", ["owner-decision", "qualification", "reject"])
 def test_reader_math_classification_survives_adjudication(tmp_path, monkeypatch, decision):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     draft = tmp_path / "paper.md"
     draft.write_text("The new summand. External application unverified by this build.\n\n## About this document\nSeminar.\n")
     result = cli("review", run.name, "--manuscript", draft, OWNER_CASE="companion",
@@ -1351,7 +1536,7 @@ def test_reader_math_classification_survives_adjudication(tmp_path, monkeypatch,
 
 
 def test_independent_reader_holds_unrelated_disclosures(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     draft = tmp_path / "paper.md"
     draft.write_text("The new summand.\n\n## About this document\nSeminar.\n")
     cli("review", run.name, "--manuscript", draft, OWNER_CASE="companion", BAD_QUOTE="1")
@@ -1580,7 +1765,7 @@ def test_edit_cannot_delete_the_next_line(monkeypatch):
 
 
 def test_missing_citation_retry_cap_and_owner_ruling(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     root = run / "release-review"
     draft = tmp_path / "paper.md"
     draft.write_text("\n" * 691 + "Theorem 2 of [L]." + "\n" * 32 + "Theorem 3 of [L]."
@@ -1594,7 +1779,7 @@ def test_missing_citation_retry_cap_and_owner_ruling(tmp_path, monkeypatch):
     assert "2 prior calls + 7 pending exceeds call cap 2" in paused.stderr
     cli("review", run.name, "--call-cap", "100", **flags)
     task = (root / "v1/verify-citations/TASK-retry.md").read_text()
-    assert json.loads(task.splitlines()[-1]) == [
+    assert json.loads(task.partition("\n\n## Packet inputs\n")[0].splitlines()[-1]) == [
         dict(key="L", result="theorem 2", line=692), dict(key="L", result="theorem 3", line=724)]
     current = json.loads((root / "current.json").read_bytes())
     blocker, = current["blockers"]
@@ -1602,14 +1787,14 @@ def test_missing_citation_retry_cap_and_owner_ruling(tmp_path, monkeypatch):
     assert "theorem 2" in reason and "not covered by the citation worker" in reason
     ruling = tmp_path / "accept.json"
     cli("owner-ruling-form", run.name, "--form", ruling, "--owner", "Editor", "--id", key,
-        "--decision", "accept", "--reason", "Owner accepts")
+        "--decision", "reject", "--reason", "Owner disputes the finding")
     refused = cli("review", run.name, "--owner-ruling", ruling, check=False)
     assert refused.returncode and "independent retry" in refused.stderr
     assert json.loads((root / "current.json").read_bytes()) == current
 
 
 def test_inline_wrong_doi_remains_held_after_owner_ruling(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     draft = tmp_path / "paper.md"
     draft.write_text("See [L] (doi:10.1234/wrong).\n\n## About this document\nSeminar.\n\n## References\n- [L] Lee.")
     url = "https://1.1.1.1/paper"
@@ -1625,13 +1810,13 @@ def test_inline_wrong_doi_remains_held_after_owner_ruling(tmp_path, monkeypatch)
     current = json.loads((root / "current.json").read_bytes())
     assert current["status"] == "held"
     retry = (root / "v1/verify-citations/TASK-retry.md").read_text()
-    assert json.loads(retry.splitlines()[-1]) == [dict(key="10.1234/wrong", result="", line=1)]
+    assert json.loads(retry.partition("\n\n## Packet inputs\n")[0].splitlines()[-1]) == [dict(key="10.1234/wrong", result="", line=1)]
     blocker, = current["blockers"]
     key, reason = blocker.split(": ", 1)
     assert "10.1234/wrong" in reason and "UNVERIFIABLE" in reason
     ruling = tmp_path / "accept.json"
     cli("owner-ruling-form", run.name, "--form", ruling, "--owner", "Editor", "--id", key,
-        "--decision", "accept", "--reason", "Owner accepts")
+        "--decision", "reject", "--reason", "Owner disputes the finding")
     refused = cli("review", run.name, "--owner-ruling", ruling, check=False)
     assert refused.returncode and "independent retry" in refused.stderr
     assert json.loads((root / "current.json").read_bytes()) == current
@@ -1918,7 +2103,7 @@ def test_trimmed_reader_quote_reaches_adjudication(tmp_path, monkeypatch):
         else:
             assert "bounded finite tests" in review.exact_edits(manuscript.read_text(), [edit], rows)
         with pytest.raises(review.PipelineError, match="exactly once"):
-            review.exact_edits(manuscript.read_text(), [dict(edit, old=prefix + ".")], rows)
+            review.exact_edits(manuscript.read_text(), [dict(edit, old=prefix.replace("finite", "infinite"))], rows)
         with pytest.raises(review.PipelineError, match="outside ruling region"):
             review.exact_edits(manuscript.read_text(), [dict(edit, old="Elsewhere.")], rows)
 
@@ -1993,7 +2178,7 @@ def test_partial_token_cannot_anchor_nearby_edit(monkeypatch, passage, quote, ol
 
     source = "Cited here.\n" + passage
     ruling = dict(id="F1", line=1, quote=quote, decision="accept")
-    with pytest.raises(PipelineError, match="outside ruling region"):
+    with pytest.raises(PipelineError, match="outside ruling region|old text must occur exactly once"):
         exact_edits(source, [dict(id="F1", old=old, new="4")], [ruling])
 
 
@@ -2068,7 +2253,7 @@ def test_short_quote_requires_line_context(monkeypatch):
         exact_edits(source, [edit], [ruling])
 
 def test_adjudicator_math_across_rounds(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     draft = tmp_path / "paper.md"
     draft.write_text("The new summand.\n\n## About this document\nSeminar.\n")
     draft.write_text("The next summand.\n" + draft.read_text())
@@ -2118,7 +2303,7 @@ def test_adjudicator_math_across_rounds(tmp_path, monkeypatch):
 @pytest.mark.parametrize("binding,workflow", [("manifest-verified", False), ("operator-attested", False),
                                               ("manifest-verified", "stable-prefixes")])
 def test_cli_import_adjudication_without_dispatch(tmp_path, monkeypatch, binding, workflow):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, workflow=workflow)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, workflow=workflow)
     draft = tmp_path / "paper.md"
     draft.write_text("The new summand.\n\n## About this document\nSeminar.\n")
     cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1")
@@ -2224,7 +2409,7 @@ def test_edition_result_locators(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_resume_paid_citation_reply(tmp_path, monkeypatch, legacy):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True)
     paper = tmp_path / "paper.md"
     paper.write_text("Lemma 2 of [L].\n\n## About this document\nSeminar.\n")
     rows = [dict(line=1, passage="Lemma 2 of [L]", checked="No source", status="UNVERIFIABLE",
@@ -2551,7 +2736,7 @@ def test_invisible_separator_before_part_holds(matched_source, control):
 
 
 @pytest.mark.parametrize("invalid", [
-    {"passage": "Theorem 7 of [K], timeout default output"},
+    {"passage": "Theorem 8 of [K], timeout default output"},
     {"status": "CONFIRMED"},
     {"status": None},
     {"passage": None},
@@ -2599,7 +2784,7 @@ def test_invalid_verdict_does_not_displace_valid_retry(monkeypatch):
 
 @pytest.mark.parametrize("feature", [False, "collateral-check"])
 def test_revision_adds_pinned_paper_to_all_packets(tmp_path, monkeypatch, feature):
-    cli, run = plan_review_run(tmp_path, monkeypatch, codex_literature=True, workflow=feature)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, codex_literature=True, workflow=feature)
     monkeypatch.setenv("EXTERNAL_REVIEW", "1")
     monkeypatch.setenv("NO_FINDINGS", "1")
     checkout = tmp_path / "paper repo"
@@ -2726,6 +2911,62 @@ def test_inventory_ranges_links_and_columns(lean_citation_evidence):
     assert {r["key"] for r in rows if r["kind"] == "bibliography"} == {"K", "B"}
 
 
+@pytest.mark.parametrize("archived", [True, False])
+def test_resume_citation_inventory_parser(lean_citation_evidence, tmp_path, archived):
+    from types import SimpleNamespace
+    from attempts import Attempts
+    from model_config import Model
+    from review_history import encoded
+    import review_citations as c
+
+    run = tmp_path / "run"
+    directory = run / "release-review/v1"
+    inputs = directory / "inputs"
+    shutil.copytree(tmp_path / "evidence", inputs / "evidence")
+    (inputs / "manuscript.md").write_text(r"See \([x,y]\)." + "\n")
+    hashes = {str(p.relative_to(inputs)): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in inputs.rglob("*") if p.is_file()}
+    engine = Model("template", "fixture", "low", "fixture")
+    state = dict(version=1, hashes=hashes, manuscript_sha256=hashes["manuscript.md"], lean_repository="",
+                 citation_model_sha256=c.citation_model_digest(engine), settling_policy=7)
+    folder = directory / "verify-citations"
+    saved = folder / "inventory.json"
+    if archived:
+        # The pre-versioning parser emitted both a key and a qualifier for this math.
+        rows = []
+        for kind, locator, start, passage, hold, ident in [
+            ("key", "", 7, "x", "missing or ambiguous source edition",
+             "9e53ff77f3997ff28bdc50aad718abbbc1202237d9697a963628a47240c72602"),
+            ("unsupported", "y", 9, "y", "Unparsed citation qualifier: y",
+             "4ea432b57c69305b239cf63bb8ab5416fec0f7de4efe0b762218a3b778d88dba"),
+        ]:
+            span = [start, start+1]
+            rows.append(dict(id=ident, kind=kind, key="x", locator=locator, span=span, locator_span=span,
+                             line=1, column=start+1, passage=passage, claim=r"See \([x,y]\)",
+                             context_sha256="5699e897abf6744df597e5e08c289d12a41eee631c11d549aac72881ca64d870",
+                             bibliography=[], urls=[], hold=hold))
+        old = encoded(dict(schema=1, manuscript_sha256=hashes["manuscript.md"], occurrences=rows,
+                           internal=[], internal_findings=[]))
+        folder.mkdir()
+        saved.write_bytes(old)
+    state_path = directory / "round.json"
+    state_path.write_bytes(encoded(state))
+    calls = Attempts(run, 1, 0)
+    config = SimpleNamespace(settings=lambda _: engine, archive=tmp_path, disallowed_hosts=[], exclusion_text=lambda: "")
+
+    c.verify_citations(directory, json.loads(state_path.read_bytes()), calls, config)
+    ledger = json.loads((inputs / c.CITATIONS).read_bytes())
+    if archived:
+        assert saved.read_bytes() == old
+        assert [(r["key"], r["locator"], r["status"]) for r in ledger["citations"]] == [
+            ("x", "", "UNVERIFIABLE"), ("x", "y", "UNVERIFIABLE")
+        ]
+    else:
+        assert json.loads(saved.read_bytes())["parser_version"] == 3
+        assert ledger["citations"] == []
+    assert ledger["inventory_sha256"] == hashlib.sha256(saved.read_bytes()).hexdigest()
+
+
 def test_citation_semantic_receipt_across_rounds(lean_citation_evidence, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from attempts import Attempts
@@ -2746,7 +2987,7 @@ def test_citation_semantic_receipt_across_rounds(lean_citation_evidence, tmp_pat
     bad_page = True
 
     def dispatch(job):
-        items = json.loads(job.prompt.splitlines()[-1])
+        items = json.loads(job.prompt.partition("\n\n## Packet inputs\n")[0].splitlines()[-1])
         packets.append(items)
         rows = []
         for item in items:
@@ -2796,7 +3037,7 @@ def test_citation_semantic_receipt_across_rounds(lean_citation_evidence, tmp_pat
     bad_page = False
     second = finish(build(2, "\n" + source))
     assert [r["kind"] for r in packets[-1]] == ["result"] and len(packets) == 3
-    assert [r["reused"] for r in second["occurrences"]] == [False, True, True, True]
+    assert [r["reused"] for r in second["occurrences"]] == [False, True]
     third = finish(build(3, "\n\n" + source))
     assert all(r["reused"] for r in third["occurrences"]) and len(packets) == 3
     assert third["citations"][0]["reference"].startswith("3:")
@@ -2988,7 +3229,7 @@ def test_reader_cache_metrics(monkeypatch):
 
 def test_collateral_candidate_and_unchanged_users(tmp_path, monkeypatch):
     """Synthetic passage pairs, with explicit unchanged users and an unrelated control."""
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, workflow="collateral-check")
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, workflow="collateral-check")
     fixture = [
         {"before": "A positive index bounds the sum.", "after": "Every index bounds the sum."},
         {"before": "Two terms remain.", "after": "One term remains."},
@@ -3048,7 +3289,7 @@ def test_automatic_collateral_holds_broken_consumer(tmp_path, monkeypatch):
     from test_owner_decisions import answer, payload
     form = tmp_path / "decisions.json"
     form.write_bytes(payload([answer("venue", "Seminar notes.", basis="PRIVATE-CANARY")]))
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, decisions=form, workflow="collateral-check")
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, decisions=form, workflow="collateral-check")
     draft = tmp_path / "draft.md"
     draft.write_text("## Lemma 7\n\nThe new summand completes the step.\n\n## Application\n\n"
                      "By Lemma 7 the summand has index zero.\n\n## About this document\nSeminar notes.\n")
@@ -3103,3 +3344,349 @@ def test_candidate_swap_after_supported_verdict(tmp_path, monkeypatch):
         next_round(parent, state, b"Candidate.", attempts=object())
     assert (root / "current.json").read_bytes() == b"parent pointer"
     assert not (root / "v2").exists()
+
+
+def test_citations_batch_uncovered_editions_and_reuse_rechecked_draft(tmp_path, monkeypatch, lean_citation_evidence):
+    from types import SimpleNamespace
+    from attempts import Attempts
+    from model_config import Model
+    import citation_inventory as inventory
+    import review_citations as citations
+    import review_history
+
+    run = tmp_path / "run"
+    directory = run / "release-review/v1"
+    inputs = directory / "inputs"
+    evidence = inputs / "evidence"
+    shutil.copytree(tmp_path / "evidence", evidence)
+    urls = [f"https://example.org/paper-{n}" for n in range(7)]
+    text = "\n\n".join(f"See {url}." for url in urls) + "\n"
+    (inputs / "manuscript.md").write_text(text)
+    (evidence / "citefinal-rechecked.md").write_text(text.replace(f"See {urls[1]}.", "This passage was reverted."))
+    quote = "The edition supports the cited result."
+    engine = Model("template", "fixture", "low", "fixture")
+    checks = [dict(kind="url", key="", locator=url, bibliography=[], claim=f"See {url}", context=f"See {url}.",
+                   url=url, source_sha256=hashlib.sha256(url.encode()).hexdigest(), status="VERIFIED", page=0,
+                   checked="The publication confirms the attribution.", quote=quote) for url in urls[:2]]
+    (inputs / "citations-final.md").write_text("```citation-checks\n" + json.dumps(checks) + "\n```\n")
+    hashes = {p.relative_to(inputs).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in inputs.rglob("*") if p.is_file()}
+    state = dict(version=1, hashes=hashes, manuscript_sha256=hashes["manuscript.md"], lean_repository="",
+                 citation_model_sha256=citations.citation_model_digest(engine), review_policy=7, settling_policy=7,
+                 review_workflow=review_history.workflow(["citation-inventory"]))
+    config = SimpleNamespace(settings=lambda _: engine, archive=tmp_path, disallowed_hosts=[], exclusion_text=lambda: "")
+    monkeypatch.setattr(citations, "fetch_text", lambda url, *args, **kwargs: (
+        url, "today", quote, url.encode(), "text/plain", [url]))
+    monkeypatch.setattr("attempts.required_login", lambda *args: {})
+    monkeypatch.setattr("attempts.native_engine", lambda engine, *args: engine)
+    packets = []
+
+    def dispatch(job):
+        assert job.prompt.splitlines()[-1] == "Deliver a JSON list."
+        items = json.loads(job.prompt.partition("\n\n## Packet inputs\n")[0].splitlines()[-1])
+        packets.append({item["url"] for item in items})
+        rows = [dict(item, checked="The publication confirms the attribution.", quote=quote, page=0,
+                     status="VERIFIED", supported_claim=item["claim"]) for item in items]
+        job.response.write_text(json.dumps(rows))
+        job.log.write_text("")
+        return 0
+
+    monkeypatch.setattr(citations, "run_template", dispatch)
+    calls = Attempts(run, 1, 1)
+    calls.retry_validation = True
+    calls.cost_question = lambda used, cap, jobs, stage: f"{stage} needs {len(jobs)} calls"
+    with pytest.raises(citations.PipelineError, match="Citation verification needs 2 calls"):
+        citations.verify_citations(directory, state, calls, config)
+    assert calls.records() == [] and packets == []
+    calls.call_cap = 2
+    citations.verify_citations(directory, state, calls, config)
+    ledger = json.loads((inputs / citations.CITATIONS).read_text())
+    assert [row["status"] for row in ledger["citations"]] == ["VERIFIED"] * 7
+    assert [row["reused"] for row in ledger["occurrences"]] == [True] + [False] * 6
+    assert packets == [set(urls[1:6]), {urls[6]}]
+    assert len(calls.records()) == 2
+    inventory.verify_objects(directory, state, ledger)
+
+
+@pytest.mark.parametrize("objection", [False, True])
+def test_unreadable_reader_report_is_saved_as_unavailable(tmp_path, monkeypatch, objection):
+    from types import SimpleNamespace
+    import release_review
+    from model_config import Model
+    from run_pipeline import Job
+
+    directory = tmp_path / "release-review/v1"
+    folder = directory / "adversarial-1"
+    folder.mkdir(parents=True)
+    engine = Model("template", "fake", "low", "fixture")
+    job = Job("release-review", folder, folder, "", engine, False, (), (), grader=folder.name)
+    state = dict(manuscript_sha256="a" * 64, slots={folder.name: dict(role="adversarial")})
+    calls = []
+
+    def unreadable(job, *args, **kwargs):
+        calls.append(job.retry)
+        raise release_review.ReaderValidationError("Unreadable response", "The proof is wrong." if objection else "")
+
+    monkeypatch.setattr(release_review, "collect_one", unreadable)
+    local = SimpleNamespace(path=tmp_path / "attempts.sqlite", continue_editorial=True,
+                            split_batch=lambda jobs: (jobs, []), admit=lambda _: {engine: None}, records=lambda: [])
+    release_review.collect_batch([job], directory, state, local)
+    assert calls == [False, True]
+    assert state["slots"][folder.name]["verdict_hold"] == "Missing independent proof verdict after an unreadable report"
+    assert "Review unavailable" in (folder / "report.md").read_text()
+    issues = (tmp_path / "ISSUES.md").read_text()
+    assert "reader reply unreadable; gate not passed" in issues
+    if objection:
+        assert "The proof is wrong." in issues
+        assert state["slots"][folder.name]["unreadable_reply"] == "The proof is wrong."
+
+
+def test_unavailable_reader_gets_the_whole_next_manuscript(tmp_path):
+    from release_review import next_round, reader_packet
+
+    directory = tmp_path / "release-review/v1"
+    inputs = directory / "inputs"
+    (inputs / "briefs").mkdir(parents=True)
+    (inputs / "briefs/cold_read.md").write_text("Read the paper.")
+    manuscript = b"# Result\n\nAn unchanged opening paragraph.\n\nOriginal ending.\n"
+    (inputs / "manuscript.md").write_bytes(manuscript)
+    digest = hashlib.sha256(manuscript).hexdigest()
+    slot = dict(engine=dict(backend="template", model="fixture", effort="low", family="fixture"), role="cold_read")
+    state = dict(version=1, review_policy=7, settling_policy=7, manuscript_sha256=digest, reader="a reader",
+                 hashes={"manuscript.md": digest},
+                 slots={"cold_read-1": dict(slot, unavailable=True), "cold_read-2": slot})
+    (directory / "round.json").write_text(json.dumps(state))
+    (directory / "disposition.json").write_text('{}')
+    next_round(directory, state, manuscript.replace(b"Original ending", b"Revised ending"))
+    second = directory.with_name("v2")
+    frozen = json.loads((second / "round.json").read_text())
+    prompt = reader_packet("cold_read-1", second, frozen)[0]["prompt"]
+    assert "Review only the supplied changed passages" not in prompt
+    assert "An unchanged opening paragraph." in prompt
+    other = reader_packet("cold_read-2", second, frozen)[0]["prompt"]
+    assert "Passages of manuscript.md follow" in other
+    assert "An unchanged opening paragraph." not in other
+
+
+@pytest.mark.parametrize("first", ['{"contested": false}', '[{"contested": false}]', "fetch failed",
+                                   "MATH-ERROR: Lemma 2 is false."])
+def test_malformed_adjudication_leaves_the_reader_finding_open(tmp_path, monkeypatch, first):
+    from types import SimpleNamespace
+    from model_config import Model
+    import review_revision as review
+
+    directory = tmp_path / "release-review/v1"
+    (directory / "inputs").mkdir(parents=True)
+    manuscript = directory / "inputs/manuscript.md"
+    manuscript.write_text("The finite bound follows from the preceding estimate.\n")
+    report = directory / "journal-1/report.md"
+    report.parent.mkdir()
+    report.write_text("# journal-1\n\nManuscript SHA-256: sample\nReviewer: fixture\n\n"
+                      "F1: The estimate lacks a necessary hypothesis.\n")
+    engine = Model("template", "fixture", "low", "fixture")
+    state = dict(version=1, findings_format=2, manuscript_sha256="sample",
+                 slots={"journal-1": {"engine": json.loads(json.dumps(vars(engine)))}})
+    records = []
+    attempts = SimpleNamespace(path=tmp_path / "attempts.sqlite", retry_validation=True,
+                               records=lambda: records.copy(), packet_directory=lambda: tmp_path, admit=lambda _: {engine: None})
+    key = "v1/journal-1/F1"
+    valid = dict(id=key, group=key, classification="defect", decision="reject", reason="Claim checked.",
+                 evidence="The manuscript's estimate.", edit="None.", contested=False, line=1,
+                 quote=manuscript.read_text().strip())
+    replies = iter((first, json.dumps([valid])))
+    monkeypatch.setattr(review, "evidence", lambda *_: {"manuscript.md": manuscript})
+    pause = True
+
+    def dispatch(job, *args, prepare, **kwargs):
+        if job.retry and pause:
+            raise review.RunPaused("Pause before the bounded retry")
+        reply = next(replies)
+        attempt = len(records) + 1
+        prepare(attempt).write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}) + "\n")
+        records.append(dict(id=attempt, job=job.name, backend=job.engine.backend, model=job.model, effort=job.effort,
+                            kind="retry" if job.retry else "initial", outcome="exit 0"))
+        return reply
+
+    monkeypatch.setattr(review, "provider_text", dispatch)
+    with pytest.raises(review.RunPaused, match="Pause before the bounded retry"):
+        review.adjudicate(directory, state, attempts)
+    pause = False
+    rows = review.adjudicate(directory, state, attempts)
+    assert [(row["id"], row["decision"]) for row in rows] == [(key, "held")]
+    assert "The estimate lacks a necessary hypothesis." in (directory / "CONSOLIDATED.md").read_text()
+    assert review.adjudicate(directory, state, None) == rows
+
+
+def test_release_reader_verdict_governs_notes():
+    from release_review import normalize_reader, reader_hold, report_findings, unlisted_reader_prose
+
+    manuscript = "The theorem follows from the stated boundedness hypothesis."
+    report = ("PROOF CORRECT\nRecommendation: accept\n"
+              "Central proof step: The earlier unresolved gap flagged in the estimate is now closed.\n"
+              f"Passage: {manuscript}\n\nNO FINDINGS\n")
+    assert reader_hold(report, "adversarial", manuscript) is None
+    assert unlisted_reader_prose(report, "adversarial", []) == ""
+
+    report = report.replace("PROOF CORRECT", "PROOF HAS A FIXABLE GAP").replace("Recommendation: accept", "Recommendation: revise")
+    report = report.replace("NO FINDINGS", "F1: [nonmathematical] Split the opening paragraph.\n\nThe bound is false without compactness.")
+    normalized = normalize_reader(report, "adversarial")
+    entries = report_findings(normalized, 2)
+    assert [row[2] for row in entries] == ["[nonmathematical] Split the opening paragraph."]
+    assert unlisted_reader_prose(normalized, "adversarial", entries) == "The bound is false without compactness."
+
+
+def test_unreadable_delta_reply_keeps_a_proof_objection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from model_config import Model
+    from reply_policy import UnresolvedReviewFinding
+    import review_revision
+
+    stage = "delta-check"
+
+    directory = tmp_path / "release-review/v1"
+    directory.mkdir(parents=True)
+    engine = Model("template", "fixture", "low", "fixture")
+    state = dict(version=1, slots={"journal-1": {"engine": vars(engine)}})
+    attempts = SimpleNamespace(path=tmp_path / "attempts.sqlite", retry_validation=True,
+                               records=lambda: [], packet_directory=lambda: tmp_path,
+                               admit=lambda _: {engine: None})
+    prompts = []
+
+    def reply(job, packet, prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return "MATH-ERROR: Lemma 2 is false." if len(prompts) == 1 else "The induction is circular."
+
+    monkeypatch.setattr(review_revision, "provider_text", reply)
+    with pytest.raises(UnresolvedReviewFinding, match="Lemma 2 is false"):
+        review_revision.editorial(directory, state, attempts, stage, "journal-1", "Check this proof", {},
+                                  lambda data: None, {"id"})
+    assert len(prompts) == 2
+    assert "Invalid JSON" in prompts[1]
+    assert not (directory / stage / "result.json").exists()
+
+
+@pytest.mark.parametrize(("stage", "rows", "resume"), [
+    ("delta", [], True),
+    ("auto-verify", [{"id": "A"}], False),
+    ("gate-verify", [], False),
+])
+def test_valid_verification_retry_supersedes_unparseable_reply(tmp_path, monkeypatch, stage, rows, resume):
+    from types import SimpleNamespace
+    from model_config import Model
+    import review_revision
+
+    directory = tmp_path / "release-review/v1"
+    directory.mkdir(parents=True)
+    engine = Model("template", "fixture", "low", "fixture")
+    state = dict(version=1, slots={"journal-1": {"engine": json.loads(json.dumps(vars(engine)))}})
+    records = []
+    attempts = SimpleNamespace(path=tmp_path / "attempts.sqlite", retry_validation=True,
+                               records=lambda: records.copy(), packet_directory=lambda: tmp_path,
+                               admit=lambda _: {engine: None})
+    malformed = '[{"id":"A",}]'
+    paused = resume
+
+    def dispatch(job, packet, prompt, *args, prepare, **kwargs):
+        if job.retry:
+            assert "Invalid JSON" in prompt
+            if paused:
+                raise review_revision.RunPaused("Pause before retry")
+        reply = json.dumps(rows) if job.retry else malformed
+        attempt = len(records) + 1
+        prepare(attempt).write_text(json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": reply}}) + "\n")
+        records.append(dict(id=attempt, job=job.name, backend=job.engine.backend, model=job.model,
+                            effort=job.effort, kind="retry" if job.retry else "initial", outcome="exit 0"))
+        return reply
+
+    monkeypatch.setattr(review_revision, "provider_text", dispatch)
+
+    def verify(data):
+        assert isinstance(data, list) and all(row["id"] == "A" for row in data)
+
+    def check():
+        return review_revision.editorial(directory, state, attempts, stage, "journal-1", "Check this proof", {},
+                                         verify, {"id"})
+
+    if resume:
+        with pytest.raises(review_revision.RunPaused, match="Pause before retry"):
+            check()
+        paused = False
+    assert check() == rows
+    assert check() == rows
+    assert json.loads((directory / stage / "result.json").read_bytes())["attempt"] == 2
+    assert json.loads((directory / stage / "reply-1.raw").read_text())["item"]["text"] == malformed
+    assert malformed not in (directory / stage / "validation-1.json").read_text()
+
+
+@pytest.mark.parametrize("verdict", [
+    "Recommendation: reject",
+    "Assessment: the proof is false",
+    "Journal assessment: The proof is false.",
+    "Verdict: FAIL",
+    "**MATH-ERROR**",
+])
+def test_journal_overall_verdict_holds_even_with_editorial_findings(tmp_path, monkeypatch, verdict):
+    cli, run = plan_review_run(tmp_path, monkeypatch, legacy=False, sections_per_example=0)
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Sums\n\nThe new summand occurs twice.\n\n## About this document\n\nSeminar notes.\n"))
+    for program in (tmp_path / "bin").iterdir():
+        code = program.read_text().replace("\nreply(result)\n", r"""
+if "Journal assessment:" in result:
+    result = result.replace("NO FINDINGS", "F1: [nonmathematical] Add a missing comma.")
+    verdict = os.environ["OVERALL_VERDICT"]
+    if verdict.startswith("Recommendation"):
+        result = result.replace("Recommendation: accept", verdict)
+    elif "assessment:" in verdict.lower():
+        result = result.replace("Journal assessment: The summation argument follows by induction on the upper index.", verdict)
+    else:
+        result = verdict + "\n" + result
+reply(result)
+""")
+        code = code.replace('if task.startswith("Adjudicate"):', r"""
+if task.startswith("Adjudicate"):
+    originals = json.loads(Path("findings.json").read_text())
+    reply(json.dumps([dict(id=key, group=key, line=3, quote="The new summand occurs twice.",
+                          decision="reject", classification="style", reason="This sentence needs no comma.",
+                          evidence="Checked the punctuation at line 3.", edit="None.", contested=False)
+                      for key in originals]))
+""")
+        program.write_text(code)
+    cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1", OVERALL_VERDICT=verdict, EXTERNAL_REVIEW="1")
+    record = json.loads((run / "release-review/current.json").read_bytes())
+    assert record["status"] == "held"
+    verdicts = [row for row in record["obligations"] if row["id"].endswith("/reader-verdict")]
+    assert {row["category"] for row in verdicts} == {"A"}
+    assert any("/journal-1/reader-verdict:" in row["blocker"] and verdict in row["blocker"] for row in verdicts)
+    assert "unreadable_readers" not in record
+    section = (run / "SUMMARY.md").read_text().split("## Reader verdicts and notes", 1)[1]
+    assert verdict in section and "Add a missing comma." not in section
+
+
+def test_owner_decision_and_saved_summary_show_each_reader_reply(tmp_path, monkeypatch):
+    cli, run = plan_review_run(tmp_path, monkeypatch, legacy=False, sections_per_example=0)
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Sums\n\nThe new summand occurs twice.\n\n## About this document\n\nSeminar notes.\n"))
+    for program in (tmp_path / "bin").iterdir():
+        code = program.read_text().replace("\nreply(result)\n", r"""
+if "Journal assessment:" in result:
+    note = "Fail to repeat the introductory comparison. I checked the upper-index argument. " + ("Details follow. " * 120) + "Only in full reply."
+    result = result.replace("NO FINDINGS", note + "\nNO FINDINGS")
+reply(result)
+""")
+        program.write_text(code)
+    cli("review", run.name, "--manuscript", draft, NO_FINDINGS="1", EXTERNAL_REVIEW="1")
+    directory = run / "release-review/v1"
+    decision = approve_in_terminal(run, directory)
+    state = json.loads((directory / "round.json").read_bytes())
+    for summary in (decision, (run / "SUMMARY.md").read_text(), (directory / "SUMMARY.md").read_text()):
+        section = summary.split("## Reader verdicts and notes", 1)[1]
+        for reader in state["slots"]:
+            assert f"### {reader}" in section
+            assert f"{reader}/report.md" in section
+        assert "PROOF CORRECT" in section
+        assert "Recommendation: accept" in section
+        assert "I checked the upper-index argument." in section
+        assert "Only in full reply." not in section
+        assert "Details follow. " * 100 not in section
+    assert "Only in full reply." in (directory / "journal-1/report.md").read_text()

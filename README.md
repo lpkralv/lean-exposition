@@ -13,13 +13,17 @@ For marketplace installation in Claude Code, run these commands.
 /plugin install lean-exposition@lean-exposition-local
 ```
 
-The three skills are [explain](skills/explain/SKILL.md), [review](skills/review/SKILL.md) and [package](skills/package/SKILL.md). The plugin is distributed under the [MIT license](LICENSE).
+After installation, open a Lean project in Claude Code and run `/lean-exposition:explain` with the theorem name. Ask for an estimate first. Planning uses the local Lean toolchain. Drafting and review use your configured model providers and can consume substantial subscription usage. To set a hard limit, specify a total call cap before starting.
 
-The six expositions of Claude's VP ≠ VNP proof in the series were generated with lean-exposition.
+The three skills are [explain](skills/explain/SKILL.md), [review](skills/review/SKILL.md) and [package](skills/package/SKILL.md). The plugin is distributed under the [MIT license](LICENSE).
 
 ## Try the example
 
 The example follows `Example.tri_twice` from a local estimate to a reviewed copy. Open the walkthrough for what to ask the agent and what to check at each step. [The example in `examples/triangular/`](examples/triangular/README.md)
+
+After planning, `lean-exposition auto RUN_ID --call-cap N` drives drafting, mathematical repair, review and PDF production. Read the run’s `STOP.md` for readiness or the next decision. [Automatic release review](docs/GUIDE.md#automatic-release-review)
+
+To choose a theorem to explain, run `lean-exposition survey` on a compiled project or a Pass A database. It checks which results the headline theorems depend on and ranks those results by source lines. [Survey a compiled project](docs/GUIDE.md#survey-a-compiled-project)
 
 ## Run Pass A
 
@@ -165,7 +169,7 @@ declaration counts.
 Pass a local release index when planning a candidate.
 
 ```sh
-bin/lean-exposition plan --project /path/to/project --root Example.tri_twice \
+scripts/lean-exposition plan --project /path/to/project --root Example.tri_twice \
   --coverage-index /path/to/releases.json
 ```
 
@@ -216,7 +220,7 @@ Literature tasks receive the account URLs to exclude. The writer gets the treatm
 ## Layout
 
 - [.claude-plugin/](.claude-plugin/README.md) Claude Code reads the plugin manifest here to discover its skills, hooks and launcher.
-- [bin/](bin/README.md) The installed lean-exposition launcher starts the engine from any project directory.
+- [scripts/](scripts/README.md) The installed lean-exposition launcher starts the engine from any project directory.
 - [docs/](docs/README.md) The user and editor guides cover planning, drafting, release review and export.
 - [examples/](examples/README.md) Start with the triangular-number project to follow one Lean theorem through planning and review.
 - [examples/triangular/Example/](examples/triangular/Example/README.md) Basic.lean supplies the definitions and induction step used by Example.tri_twice.
@@ -237,3 +241,7 @@ Literature tasks receive the account URLs to exclude. The writer gets the treatm
 - [tests/fixtures/](tests/fixtures/README.md) Tests use these Lean sources, provider stand-ins and saved review packets to exercise the theorem-to-exposition workflow offline.
 - [tests/fixtures/folded-cycles/](tests/fixtures/folded-cycles/README.md) Graph tests compile this Lake project to check how mutually dependent Lean declarations are grouped before planning.
 - [tests/fixtures/paper-case/](tests/fixtures/paper-case/README.md) Paper-stage tests use these manuscript and typesetting inputs to check the posting bundle.
+
+## Typeset a reviewed manuscript
+
+Release review runs the layout writer, checks the result against the reviewed Markdown and compiles the PDF before the version is ready. Use `review --layout FILE` to check supplied LaTeX or `plan --skip-layout` to record an opt-out. [Layout and release workflow](docs/GUIDE.md#layout-before-release)

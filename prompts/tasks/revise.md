@@ -1,18 +1,18 @@
 # Evidence-checked revision
 
-Work in the current folder. Read only {{assembly_in}}, route.json, the local logic audit in report.md, the statements and proofs in units4.json, the independent review reports listed below, and relevant .lean files under {{archive_path}}. Use no web. Do the work yourself without spawning agents.
+Work in the current folder. Read only {{assembly_in}}{{revise_concordance}}, strategy.json, scope.json, supply.json, route.json, facts.md,{{revise_audit}} the statements and proofs in units4.json, the independent review reports listed below, and relevant .lean files under {{archive_path}}. Use no web. Do the work yourself without spawning agents.
 
 {{exclusions}}
 
 {{review_reports}}
 
-Check every audit and reviewer finding against the current exposition and the evidence in units4.json or the Lean. Apply a change only when the Lean or a computation supports it. For overlapping findings, record a decision for each and cross-reference any shared edit. If a finding's line has moved, locate its quotation before deciding whether it applies.
+{{writing_brief}}
+
+Check every {{revise_audit_findings}}reviewer finding against the current exposition and the evidence in units4.json or the Lean. Check every mathematical change against Lean or a computation. Apply editorial changes when they improve the exposition under the writing brief. For overlapping findings, record a decision for each and cross-reference any shared edit. If a finding's line has moved, locate its quotation before deciding whether it applies.
 
 Classical antecedents must be named. Preserve the name of each classical or previously published result or method at the step that uses or follows it, along with any supported source citation. Restore missing names where the evidence supports them. Never present such a step as new. Keep stated distinctions between what works, what fails, and why.
 
-Include or update one short “Role in the whole proof” paragraph. Follow the chain in route.json to the named main theorem. Open the cited Lean proofs and explain what each verified link passes forward. If the route is unavailable or a link fails verification, explain the part you can establish and where the trace stops. Record any changes in the edit log.
-
-Use plain mathematical descriptions in the running text. Put Lean declaration names and line references only in the “Appendix: concordance” section. State once that a dagger (†) marks a claim outside the Lean formalization, and use † at each such claim. Remove repeated parenthetical status tags, `[read: ...]` markers, and internal notes or template material. Avoid workflow wording such as “the archive” and “this pipeline” in the exposition. Preserve the Overview after the statement and the Worked example, checking any changes against the mathematics.
+Preserve the writing brief’s required passages in place. Explain verified mathematical links to the main theorem in the role section and record their Lean locations in {{concordance}}. {{source_locations}} {{#sources_only_daggers}}Apply the writing brief’s source-only dagger convention and proof endings.{{else}}Use † for claims outside the scope stated in the closing Sources and checking section.{{/sources_only_daggers}} Check any revised examples against the mathematics.
 
 Write {{assembly_out}} as a copy of {{assembly_in}} with the supported edits. Preserve correct content and keep every untouched line verbatim, in its original order. Leave the input files intact. Check the diff for unrelated edits.
 

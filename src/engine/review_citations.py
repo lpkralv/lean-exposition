@@ -17,27 +17,75 @@ from urllib.parse import unquote, urlsplit
 import re
 from tempfile import TemporaryDirectory
 
+from citation_problem import INSTRUCTION as PROBLEM_INSTRUCTION, classified_prompt, problem as source_problem
 from model_backends import run_template
 from portable_build import write_json
 from model_json import encodable_reply
+import reply_policy
+from packet_prompt import INPUT_REQUEST, JSON_LIST, SUFFIX, is_retry, retry_prompt, with_manifest
 from report_markup import report_keyword, report_line
 from review_lean_refs import LeanReferences, repository_origin
-from release_review import CITATIONS, citation_model_digest, provider_log_text, provider_text
+from release_review import CITATIONS, frozen_concordance, citation_model_digest, provider_log_text, provider_text
 from review_paper import PAPER_FILES, PDF, TEXT, URL, paper_urls
 from review_history import packet_identity
 from review_replies import imported_reply, prepare_reply, saved_replies
-from run_pipeline import (BIB_LABEL, EXTERNAL_URL, Job, PipelineError, bibliography_entry_spans, check_citation_host,
+from text_match import AnchorResolver, contains
+from run_pipeline import (BIB_LABEL, CONCORDANCE, EXTERNAL_URL, Job, PipelineError, ProviderAccessPaused, bibliography_entry_spans, check_citation_host, check_provider_access,
                           citation_host, trim_url_punctuation, input_hash, logged_web_hosts, parse_model_json, read_record)
 
 
+def citation_reply(response, *, inventory=True):
+    rows = parse_model_json(response, citation_commentary=inventory,
+                            expected_fields={"checked", "line", "passage", "url", "quote", "status",
+                                             "correction", "result", "key", "column", "id", "page", "problem"})
+    if not isinstance(rows, list):
+        raise ValueError("Expected a list of citation evidence")
+    return encodable_reply(rows)
+
+
+def unreadable_citation_rows(ledger):
+    return [row for row in ledger.get("citations", ()) if row.get("status") == "UNVERIFIABLE"
+            and row.get("checked", "").startswith("Not checked:") and "Reply error:" in row["checked"]]
+
+
+CITATION_REPLY_CHATTER = re.compile(r"(?im)^[ \t]*(?:Here are the (?:citation )?rows:|Hope this helps[.!]?)[ \t]*$")
+
+
+def unbound_citation_prose(response):
+    """Preserve free text outside a rejected citation envelope as unchecked evidence."""
+    fences = list(re.finditer(r"(?m)^\s*```[^\n]*$", response))
+    tail = response[fences[-1].end():] if len(fences) >= 2 else response
+    tail = CITATION_REPLY_CHATTER.sub("", tail).strip()
+    while tail.startswith(("[", "{")):
+        try:
+            _, end = json.JSONDecoder().raw_decode(tail)
+        except ValueError:
+            return ""
+        tail = tail[end:].strip()
+    return tail
+
+
 def verify_citations(directory, state, attempts, config, *, import_request=None, retry_failed=False):
+    def hold_reply_objections(objections):
+        raise reply_policy.UnresolvedReviewFinding("An unreadable citation reply left unclassified source evidence:\n"
+                                                   + "\n".join(objections))
+
     manuscript = directory / "inputs/manuscript.md"
     source = manuscript.read_bytes().decode()
     digest = sha256(source.encode()).hexdigest()
     if digest != state["manuscript_sha256"]:
         raise PipelineError("Changed frozen input: manuscript.md")
-    inventory_mode = "citation-inventory" in state.get("review_workflow", {}).get("features", [])
+    if objections := [text for saved in state.get("citation_reply_objections", ())
+                      if (text := unbound_citation_prose(saved))]:
+        hold_reply_objections(objections)
+    state.pop("citation_reply_objections", None)
+    side = frozen_concordance(directory, state)
+    scoped = state.get("settling_policy") == 7
+    workflow_inventory = "citation-inventory" in state.get("review_workflow", {}).get("features", [])
+    inventory_mode = scoped or workflow_inventory
     output = directory / "inputs" / CITATIONS
+    replace_ledger = False
+    readers_started = False
     if state.get("citation_manuscript") == digest:
         if import_request:
             raise PipelineError("Already completed citation verification")
@@ -46,13 +94,21 @@ def verify_citations(directory, state, attempts, config, *, import_request=None,
         if state.get("evidence_generation"):
             from review_parking import citation_receipt
             citation_receipt(directory, state)
-        if inventory_mode:
+        ledger = read_record(output)
+        if workflow_inventory or (scoped and "citation_editions_sha256" in state):
             from citation_inventory import verify_objects
-            verify_objects(directory, state, read_record(output))
-        return
+            verify_objects(directory, state, ledger)
+        replace_ledger = retry_failed and bool(unreadable_citation_rows(ledger)) and not state.get("evidence_generation")
+        if not replace_ledger:
+            return
+        from review_parking import reader_step
+        readers_started = any(row["job"].startswith(reader_step(state) + "/") for row in attempts.records())
+        if readers_started and (directory / "disposition.json").is_file():
+            raise PipelineError("Retry citations for a completed review through a new evidence generation.")
     repository = state["lean_repository"] if "lean_repository" in state else repository_origin(config)
     refs = LeanReferences(directory / "inputs", state["hashes"], repository, config.archive)
     internal_findings = []
+    side_checks = concordance_references(side.read_text(encoding="utf-8"), refs) if side else {}
 
     if inventory_mode and PAPER_FILES.intersection(state["hashes"]) and not PAPER_FILES <= state["hashes"].keys():
         raise PipelineError("Incomplete frozen source paper")
@@ -64,8 +120,14 @@ def verify_citations(directory, state, attempts, config, *, import_request=None,
     if "evidence_generation" in state:
         grader += "-evidence-" + state["evidence_generation"]
     job = Job("release-citations", folder, folder, "", engine, False, (), (), grader=grader)
-    records = [r for r in attempts.records() if r["job"] == job.name]
+    records = [r for r in attempts.records() if r["job"] == job.name and r["outcome"] != "access paused"]
     job = replace(job, retry=bool(records))
+    # Resume pre-13z12 per-edition packets using their original grouping.
+    historical_prompts = (read_record(folder / f"reply-{row['id']}.json").get("packet", {}).get("prompt")
+                          for row in records)
+    batching = inventory_mode and all(
+        prompt.endswith(SUFFIX + JSON_LIST + ".\n") for prompt in historical_prompts if prompt is not None
+    )
     scope = """Verify every external literature reference in manuscript.md, including bibliography-only
 entries, repeated uses, every numbered result in a sentence containing a citation key, and link captions containing a citation key."""
     prompt = """
@@ -88,6 +150,8 @@ URL or quotation. Include each printed DOI and external URL, including inline oc
 only if there are no references.
 Leave the manuscript intact.
 """ + config.exclusion_text() + "\nDisallowed evidence hosts: " + ", ".join(config.disallowed_hosts)
+    if not inventory_mode and classified_prompt(folder):
+        prompt += PROBLEM_INSTRUCTION
     ledger = "citations-final.md"
     with TemporaryDirectory(dir=attempts.packet_directory(), prefix="exposition-citations-") as temp:
         packet = Path(temp).resolve()
@@ -107,8 +171,20 @@ Leave the manuscript intact.
             prompt += (f"\nFor {pinned}, use the frozen {PDF} and page-marked {TEXT} in place of a web fetch. "
                        "Check page, section and result locators and quote the supporting text. "
                        "Report the pinned URL in each row for this paper.")
-        external, internal = external_manuscript(source, refs, findings=internal_findings, local_sources=local_sources,
-                                                 coordinates=inventory_mode)
+        # Archived inventories and their reply packets keep their original coordinates and bytes.
+        from front_matter import citation_text
+        citation_source = source
+        inventory_path = folder / "inventory.json"
+        saved_inventory = read_record(inventory_path) if inventory_mode else {}
+        if inventory_mode and ((not records and not inventory_path.exists())
+                               or saved_inventory.get("template_exemption")):
+            citation_source = citation_text(source, state.get("front_matter"))
+        omit_note = (scoped and not saved_inventory
+                     or saved_inventory.get("citation_note_exemption"))
+        if inventory_mode and omit_note:
+            citation_source = mask_citation_note(citation_source)
+        external, internal = external_manuscript(citation_source, refs, findings=internal_findings, local_sources=local_sources,
+                                                 coordinates=inventory_mode, scoped=scoped)
         (packet / "manuscript.md").write_bytes(external.encode())
         if ledger in state["hashes"]:
             leads = (directory / "inputs" / ledger).read_bytes()
@@ -127,30 +203,70 @@ Leave the manuscript intact.
             from citation_inventory import CitationReview
             review = CitationReview(directory, state, external, source, local_sources, refs, config.disallowed_hosts,
                                     internal, internal_findings)
-            review.stage(packet)
+            if citation_source != source:
+                from citation_inventory import digest as inventory_digest
+                if citation_text(source, state.get("front_matter")) != source:
+                    review.inventory["template_exemption"] = True
+                if omit_note:
+                    review.inventory["citation_note_exemption"] = True
+                review.inventory_digest = inventory_digest(review.inventory)
+            review.stage(packet, cached_only=getattr(attempts, "fake", False))
         dispatch_inputs = {str(p.relative_to(packet)): input_hash(p, job.name) for p in packet.rglob("*") if p.is_file()}
         pending = state.get("pending_citation_coverage")
         provenance = pending.get("provenance", {}) if pending else {}
 
         checker_attempt = None
+        validation_error = ""
+        reply_objections = [text for saved in (pending or {}).get("reply_objections", ())
+                            if (text := unbound_citation_prose(saved))]
 
-        def request(worker, instruction, validate):
-            nonlocal provenance, checker_attempt
-            identity = dict(inputs=state["hashes"], engine=citation_model_digest(engine), prompt=instruction, **packet_identity(state))
+        def save_objection(response):
+            objection = unbound_citation_prose(response)
+            if objection and objection not in reply_objections:
+                reply_objections.append(objection)
+            return objection
 
-            def accept(response, log, *, remember=True):
-                nonlocal pending
-                rows = parse_model_json(response, expected_fields={"checked", "line", "passage", "url", "quote",
-                                                                   "status", "correction", "result", "key", "column"})
-                if not isinstance(rows, list):
-                    raise PipelineError("Expected a list of citation evidence")
-                rows = encodable_reply(rows)
+        def packet_for(instruction):
+            historical = with_manifest(instruction, dispatch_inputs)
+            prompt = with_manifest(instruction, dispatch_inputs, reply=JSON_LIST)
+            compatible = {instruction, historical, retry_prompt(historical, legacy=True), prompt, retry_prompt(prompt)}
+            inputs = {k: v for k, v in state["hashes"].items() if not replace_ledger or k != CITATIONS}
+            identity = dict(inputs=inputs, engine=citation_model_digest(engine),
+                            prompt=prompt, **packet_identity(state))
+            return prompt, compatible, identity
+
+        def request(worker, instruction, validate, *, previous=None):
+            nonlocal provenance, checker_attempt, validation_error
+            from review_revision import InputRequest, record_input_request
+
+            instruction, compatible, identity = packet_for(instruction)
+            if previous is not None:
+                compatible.update(packet_for(previous)[1])
+
+            def accept(response, log, *, remember=True, unreadable=None):
+                nonlocal pending, validation_error
+                try:
+                    if unreadable is not None:
+                        raise ValueError(str(unreadable))
+                    rows = citation_reply(response, inventory=inventory_mode)
+                except ValueError as error:
+                    objection = save_objection(response)
+                    if INPUT_REQUEST.search(response):
+                        raise InputRequest(worker, response) from error
+                    if import_request:
+                        raise
+                    validation_error = str(error) + (f" Reader objection: {objection}" if objection else "")
+                    rows = []
                 hosts = logged_web_hosts(log)
                 try:
                     return validate(rows, hosts)
                 except MissingCoverage:
                     if remember and not pending:
                         pending = dict(rows=rows, hosts=sorted(hosts))
+                        if validation_error:
+                            pending["validation_error"] = validation_error
+                        if reply_objections:
+                            pending["reply_objections"] = reply_objections.copy()
                         if provenance:
                             pending["provenance"] = provenance
                         state["pending_citation_coverage"] = pending
@@ -160,17 +276,20 @@ Leave the manuscript intact.
             importing = import_request is not None
             if importing and inventory_mode:
                 manifest = read_record(folder / f"reply-{import_request[1]}.json")
-                importing = manifest.get("packet") == identity
+                archived = manifest.get("packet", {})
+                historical = archived.get("prompt")
+                importing = historical in compatible and archived == dict(identity, prompt=historical)
             if importing:
                 checker_attempt = import_request[1]
                 if engine.backend == "template":
                     raise PipelineError("Citation log import requires a direct provider")
-                raw, _, provenance = imported_reply(worker, records, import_request, identity, {instruction},
+                raw, _, provenance = imported_reply(worker, records, import_request, identity, compatible,
                                                      dispatch_inputs)
                 if "review_workflow" in state and provenance["binding"] != "manifest-verified":
                     raise PipelineError("Import requires the frozen workflow packet manifest")
                 return accept(provider_log_text(worker, raw), raw.decode())
-            for raw, _, attempt in saved_replies(worker, records, identity, {instruction}, dispatch_inputs):
+            regenerate = False
+            for raw, historical, attempt in saved_replies(worker, records, identity, compatible, dispatch_inputs):
                 checker_attempt = attempt
                 try:
                     if engine.backend == "template":
@@ -178,10 +297,31 @@ Leave the manuscript intact.
                         if not isinstance(saved, dict) or not all(isinstance(saved.get(k), str)
                                                                  for k in ("response", "log")):
                             raise PipelineError("Invalid saved template reply")
-                        return accept(saved["response"], saved["log"])
-                    return accept(provider_log_text(worker, raw), raw.decode())
+                        response, log = saved["response"], saved["log"]
+                    else:
+                        response, log = provider_log_text(worker, raw), raw.decode()
+                    if retry_failed:
+                        try:
+                            citation_reply(response, inventory=inventory_mode)
+                        except ValueError:
+                            save_objection(response)
+                            raise
+                    return accept(response, log)
                 except MissingCoverage:
                     raise
+                except InputRequest as error:
+                    record_input_request(attempts, worker, attempt, error)
+                    if batching:
+                        validation_error = str(error)
+                        return []
+                    if is_retry(historical) or any(r["id"] > attempt for r in records):
+                        raise
+                    regenerate = True
+                    break
+                except reply_policy.UnusableReply as error:
+                    if retry_failed:
+                        break
+                    return accept("", "", unreadable=error)
                 except (ValueError, PipelineError) as error:
                     if not retry_failed:
                         raise PipelineError(f"Saved citation attempt {attempt} failed validation: {error}. "
@@ -197,7 +337,7 @@ Leave the manuscript intact.
                 # Older templates left only the task, response and diagnostic log.
                 # They can reproduce a hard error but cannot prove packet binding.
                 if (last["outcome"] == "exit 0" and not (folder / f"reply-{last['id']}.json").exists()
-                        and archived.task.is_file() and archived.task.read_text() == instruction
+                        and archived.task.is_file() and archived.task.read_text() in compatible
                         and archived.response.is_file() and archived.log.is_file()):
                     try:
                         accept(archived.response.read_text(), archived.log.read_text(), remember=False)
@@ -206,36 +346,58 @@ Leave the manuscript intact.
                     except (ValueError, PipelineError) as error:
                         raise PipelineError(f"Saved citation attempt {last['id']} failed validation: {error}. "
                                             "Use --retry-citations for a new call.") from error
-            login = attempts.admit([worker])[engine]
+            for recovered in (regenerate, True):
+                dispatch_prompt = retry_prompt(instruction) if recovered else instruction
+                if recovered:
+                    worker = replace(worker, retry=True)
+                    worker.task.write_text(dispatch_prompt, encoding="utf-8")
+                login = attempts.admit([worker])[engine]
 
-            def prepare(attempt):
-                nonlocal checker_attempt
-                checker_attempt = attempt
-                return prepare_reply(worker, attempt, identity, dispatch_inputs)
+                def prepare(attempt):
+                    nonlocal checker_attempt
+                    checker_attempt = attempt
+                    return prepare_reply(worker, attempt, dict(identity, prompt=dispatch_prompt), dispatch_inputs)
 
-            if engine.backend == "template":
-                worker = replace(worker, cwd=packet, prompt=instruction)
-                worker.task.write_text(instruction)
-                worker.response.unlink(missing_ok=True)
-                raw_path = None
+                if engine.backend == "template":
+                    worker = replace(worker, cwd=packet, prompt=dispatch_prompt)
+                    worker.task.write_text(dispatch_prompt)
+                    worker.response.unlink(missing_ok=True)
+                    raw_path = None
 
-                def prepare_template(attempt):
-                    nonlocal raw_path
-                    raw_path = prepare(attempt)
+                    def prepare_template(attempt):
+                        nonlocal raw_path
+                        raw_path = prepare(attempt)
 
-                def dispatch_template():
-                    code = run_template(worker)
-                    if not code and worker.response.is_file():
-                        write_json(raw_path, dict(response=worker.response.read_text(), log=worker.log.read_text()))
-                    return code
+                    def dispatch_template():
+                        code = run_template(worker)
+                        log = worker.log.read_text(errors="replace") if worker.log.is_file() else ""
+                        try:
+                            check_provider_access(worker, log, failed=bool(code))
+                        except ProviderAccessPaused:
+                            raw_path.with_suffix(".json").unlink(missing_ok=True)
+                            raise
+                        if not code and worker.response.is_file():
+                            write_json(raw_path, dict(response=worker.response.read_text(), log=log))
+                        return code
 
-                if attempts.invoke(worker, dispatch_template, prepare=prepare_template) or not worker.response.is_file():
-                    raise PipelineError(f"Citation verification failed. See {worker.log}")
-                response = worker.response.read_text()
-            else:
-                response = provider_text(worker, packet, instruction, attempts, login, read_files=True,
-                                         prepare=prepare)
-            return accept(response, worker.log.read_text())
+                    if attempts.invoke(worker, dispatch_template, prepare=prepare_template) or not worker.response.is_file():
+                        raise PipelineError(f"Citation verification failed. See {worker.log}")
+                    response = worker.response.read_text()
+                else:
+                    try:
+                        response = provider_text(worker, packet, dispatch_prompt, attempts, login, read_files=True,
+                                                 prepare=prepare)
+                    except reply_policy.UnusableReply as error:
+                        return accept("", "", unreadable=error)
+                try:
+                    return accept(response, worker.log.read_text())
+                except InputRequest as error:
+                    record_input_request(attempts, worker, checker_attempt, error)
+                    if batching:
+                        validation_error = str(error)
+                        return []
+                    if recovered:
+                        raise
 
         def validate_first(rows, hosts):
             return validate_citations(rows, external, config.disallowed_hosts, hosts, refs, local_sources=local_sources)
@@ -245,12 +407,31 @@ Leave the manuscript intact.
                 """An imported packet committed its rows. Further calls require resume."""
 
             def check(items, retry):
+                nonlocal validation_error
+                validation_error = ""
+                if retry:
+                    reply_policy.decide(reply_policy.run_for(attempts), job.name, "item",
+                                        ", ".join(row["id"] for row in items),
+                                        "Missing or invalid edition-bound source verdicts", calls=1)
                 instruction = review.instruction(items, retry)
-                rows = request(replace(job, retry=job.retry or retry), instruction, lambda data, hosts: data)
-                return rows, checker_attempt
+                worker = replace(job, retry=retry or (not batching and job.retry))
+                rows = request(worker, instruction, lambda data, hosts: data,
+                               previous=review.instruction(items, retry, diagnostics=False))
+                return rows, checker_attempt, validation_error
+
+            def preflight(batches, retry):
+                pending = []
+                for items in batches:
+                    _, compatible, identity = packet_for(review.instruction(items, retry))
+                    compatible.update(packet_for(review.instruction(items, retry, diagnostics=False))[1])
+                    if next(saved_replies(job, records, identity, compatible, dispatch_inputs), None) is None:
+                        pending.append(job)
+                attempts.preflight(pending, stage="Citation verification retry" if retry else "Citation verification")
 
             try:
-                citations, fetches, support = review.verify(check)
+                citations, fetches, support = review.verify(
+                    check, preflight if getattr(attempts, "retry_validation", False) else None,
+                    legacy=not batching)
             except ImportComplete:
                 return provenance
             if import_request and not provenance:
@@ -268,17 +449,71 @@ Leave the manuscript intact.
                 if importing_initial:
                     # Importing an initial reply never dispatches the missing-coverage retry.
                     return provenance
-                instruction = ("Verify only the listed missing items in manuscript.md." + prompt
+                problem = pending.get("validation_error")
+                diagnostic = f"\nThe previous reply failed validation: {problem}" if problem else ""
+                instruction = ("Verify only the listed missing items in manuscript.md." + prompt + diagnostic
                                + "\nReturn rows only for these missing items:\n" + json.dumps(error.items))
 
                 def validate_retry(rows, hosts):
                     return validate_citations(pending["rows"], external, config.disallowed_hosts, set(pending["hosts"]),
                                               refs, retry=(rows, hosts), local_sources=local_sources)
 
+                reply_policy.decide(reply_policy.run_for(attempts), job.name, "item", "missing citation rows",
+                                    "Unverified source coverage", calls=1)
                 citations, fetches = request(replace(job, retry=True), instruction, validate_retry)
+        if reply_objections:
+            state["citation_reply_objections"] = reply_objections
+            write_json(directory / "round.json", state)
+            hold_reply_objections(reply_objections)
     state.pop("pending_citation_coverage", None)
+    from review_settling import enabled, citation_key
+    if enabled(state):
+        lines = manuscript_lines(source)
+        for index, row in enumerate(citations):
+            match = re.match(r"(\d+):(\d+):(\d+):", row["reference"])
+            if match:
+                row.setdefault("line", int(match[1]))
+                row.setdefault("passage", lines[int(match[1])-1][int(match[2]):int(match[3])])
+            if match:
+                row["content_key"] = citation_key(row, lines)
+                row["coordinates"] = row["reference"]
+                row["reference"] = row["content_key"]
+                if "locator_reference" in row:
+                    row["locator_reference"] = row["content_key"]
+                # Whole-document coverage may append a hold absent from the
+                # primary inventory. It has coordinates but no support entry.
+                if inventory_mode and index < len(support):
+                    support[index].update(reference=row["reference"], coordinates=row["coordinates"])
+    if getattr(attempts, "continue_editorial", False):
+        from operational_issues import record
+        if unreadable := unreadable_citation_rows({"citations": citations}):
+            record(attempts.path.parent, "Unreadable citation reply",
+                   f"{len(unreadable)} rows remain Not checked. {unreadable[0]['checked']}")
+    if readers_started:
+        # Keep the ledger and reports that the earlier reader packets used.
+        from release_review import pending_slot
+        from review_history import contained, publish
+
+        old_hash = state["hashes"][CITATIONS]
+        history = folder / "superseded" / old_hash
+        publish(directory, history / CITATIONS, output.read_bytes(), immutable=True)
+        publish(directory, history / "round.json", (directory / "round.json").read_bytes(), immutable=True)
+        for name, slot in state["slots"].items():
+            report = directory / name / "report.md"
+            if report.is_file():
+                if slot.get("report_sha256") and input_hash(report, name) != slot["report_sha256"]:
+                    raise PipelineError(f"Changed completed report: {name}")
+                publish(directory, history / name / "report.md", report.read_bytes(), immutable=True)
+        for name in ("adjudicate", "adjudicate-quote-followup", "findings.json", "CONSOLIDATED.md", "ADJUDICATION.md"):
+            path = contained(directory, directory / name)
+            if path.exists():
+                path.rename(contained(directory, history / name))
+        state["reader_citation_pass"] = old_hash
+        state["slots"] = {name: pending_slot(slot["role"], slot["engine"]) for name, slot in state["slots"].items()}
+        state["review_scope"], state["scope_text"] = "full", ""
     write_json(output, dict(manuscript_sha256=digest, model=engine.model, citations=citations,
                             fetches=fetches, internal=internal, internal_findings=internal_findings,
+                            **({"concordance": side_checks} if side else {}),
                             **({"occurrences": support, "inventory_sha256": review.inventory_digest,
                                 "editions_sha256": review.editions_digest} if inventory_mode else {}),
                             **({"provenance": provenance} if provenance else {})))
@@ -290,6 +525,17 @@ Leave the manuscript intact.
         citation_receipt(directory, state, commit=True)
     write_json(directory / "round.json", state)
     return provenance
+
+
+def mask_citation_note(source):
+    from manuscript_layout import headings, mask
+
+    sections = list(headings(source))
+    for index, (start, _, level, title) in reversed(list(enumerate(sections))):
+        if title.strip().casefold() == "citation note":
+            end = next((pos for pos, _, depth, _ in sections[index + 1:] if depth <= level), len(source))
+            source = source[:start] + mask(source[start:end]) + source[end:]
+    return source
 
 
 class SourceHTML(HTMLParser):
@@ -329,7 +575,7 @@ def fetch_text(url, disallowed=(), lean_refs=None, *, edition=False):
     return None
 
 
-def fetch_hop(url, *, edition=False):
+def fetch_hop(url, *, edition=False, raw=False):
     parsed = urlsplit(url)
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -346,11 +592,14 @@ def fetch_hop(url, *, edition=False):
         with TemporaryDirectory() as folder:
             body = Path(folder) / "source"
             call = subprocess.run(
-                ["curl", "-q", "--silent", "--fail", "--globoff", "--proto", "=http,https",
+                ["curl", "-q", "--silent", "--fail", "--user-agent",
+                 "lean-exposition/1.0 (+https://github.com/lpkralv/lean-exposition)", "--globoff", "--proto", "=http,https",
                  "--noproxy", "*", "--resolve", f"{host}:{port}:{pinned}", "--max-time", "15",
                  "--max-filesize", "8388608", "--output", str(body),
                  "--write-out", "%{http_code}\n%{url_effective}\n%{content_type}\n%{redirect_url}", "--", url],
                 capture_output=True, timeout=20)
+            if raw and call.stdout.partition(b"\n")[0] == b"429":
+                raise PipelineError(f"Source fetch paused by {host} (HTTP 429). Resume later.")
             if call.returncode:
                 return None
             status, final, content_type = call.stdout.decode().split("\n", 2)
@@ -359,6 +608,8 @@ def fetch_hop(url, *, edition=False):
                 return redirect if redirect and len(redirect) <= 2048 else None
             if status != "200" or len(final) > 2048:
                 return None
+            if raw:
+                return 200, final, {"Content-Type": content_type}, body.read_bytes()
             original = body.read_bytes() if edition else None
             if content_type.lower().startswith("application/pdf"):
                 converted = subprocess.run(["pdftotext", "-enc", "UTF-8", str(body), "-"],
@@ -670,7 +921,17 @@ LOCATOR = re.compile(rf"{EXTERNAL_URL.pattern}|(?<![\w/]){DOI}", re.I)
 
 def locator_occurrences(text):
     for match in LOCATOR.finditer(text):
-        raw = trim_url_punctuation(match[0])
+        raw = match[0]
+        if text[max(0, match.start() - 2):match.start()] == "](":
+            # Stop at the closing Markdown delimiter even when a footnote or
+            # punctuation is attached to the link with no intervening space.
+            depth = 0
+            for i, char in enumerate(raw):
+                if char == ")" and not depth:
+                    raw = raw[:i]
+                    break
+                depth += (char == "(") - (char == ")")
+        raw = trim_url_punctuation(raw)
         locator = unescape(raw)
         if raw.startswith("10."):
             locator = "https://doi.org/" + locator
@@ -681,7 +942,7 @@ def manuscript_locators(text):
     return {url for _, _, url in locator_occurrences(text)}
 
 
-def external_manuscript(source, refs, *, findings=None, local_sources=(), coordinates=False):
+def external_manuscript(source, refs, *, findings=None, local_sources=(), coordinates=False, scoped=False):
     """Mask checked internal references, retaining manuscript line and column coordinates."""
     masked = list(source)
     internal = []
@@ -710,6 +971,9 @@ def external_manuscript(source, refs, *, findings=None, local_sources=(), coordi
 
     def hide_link(start, end, caption):
         # Preserve the caption coordinates for the worker's evidence rows.
+        if scoped:
+            hide(start, end)
+            return
         if bibliography_keys(caption, known):
             start += len(caption) + 2
         else:
@@ -753,6 +1017,26 @@ def external_manuscript(source, refs, *, findings=None, local_sources=(), coordi
         if check(*code.span(), refs.check_key, code[1], known):
             hide(*code.span())
     return "".join(masked), internal
+
+
+def concordance_references(source, refs):
+    """Check source locators in their own coordinates, outside the literature inventory."""
+    from repair_evidence import LEAN
+
+    findings = []
+    visible, internal = external_manuscript(source, refs, findings=findings, coordinates=True, scoped=True)
+    for match in LEAN.finditer(visible):
+        line = source.count("\n", 0, match.start()) + 1
+        column = match.start() - source.rfind("\n", 0, match.start())
+        reference = match[0]
+        try:
+            first, last = match["start"], match["end"]
+            refs.check_file(match["file"], f"{first}-{last}" if last else first)
+        except PipelineError as error:
+            findings.append(dict(line=line, column=column, reference=reference, reason=str(error)))
+        else:
+            internal.append(dict(line=line, column=column, reference=reference, span=list(match.span())))
+    return dict(path=CONCORDANCE, internal=internal, findings=findings)
 
 
 def resolver_doi(url):
@@ -854,7 +1138,8 @@ def manuscript_lines(source):
     return source.replace("\r\n", "\n").split("\n")
 
 
-def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None, *, retry=None, local_sources=None, frozen_only=False):
+def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None, *, retry=None,
+                       local_sources=None, frozen_only=False, scoped=False):
     if not isinstance(rows, list):
         raise PipelineError("Expected a list of citation evidence")
     local_sources = local_sources or {}
@@ -907,11 +1192,15 @@ def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None
                 raise PipelineError(problem)
             return invalid_row("has no valid manuscript line or passage")
         content = lines[line - 1]
-        start = row.get("column", content.find(passage) + 1)
-        if type(start) is not int or start < 1 or not content.startswith(passage, start - 1):
-            return invalid_row("does not quote the frozen passage at the reported location")
-        start -= 1
-        results = numbered_results(passage, range_limit)
+        matcher = AnchorResolver(content)
+        column = row.get("column")
+        matches = matcher.matches(passage, column=column - 1 if type(column) is int else None)
+        if not matches or ("column" in row and type(column) is not int):
+            return invalid_row(matcher.diagnostic(f"citation row {index + 1}, line {line}", passage,
+                                                  label="does not quote the frozen passage at the reported location"))
+        start, end = matches[0]
+        passage = content[start:end]
+        results = [] if scoped else numbered_results(passage, range_limit)
         inferred = results[0] if len(results) == 1 and status != "VERIFIED" else ""
         result = row.get("result", inferred)
         if not BLOCK_END.search(result) and (match := RESULTS.fullmatch(result)):
@@ -936,7 +1225,7 @@ def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None
             raise PipelineError("Internal Lean URL returned as external evidence")
         if url and status != "UNVERIFIABLE":
             check_citation_host("citation verification", citation_host(url), disallowed)
-        if not result and (match := RESULTS.search(passage)):
+        if not scoped and not result and (match := RESULTS.search(passage)):
             hold_row(clean, row, index, match[0], lines[line - 1], "requires a single exact locator")
             return clean
         if status == "CORRECTED":
@@ -944,8 +1233,9 @@ def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None
                 raise PipelineError("Corrected citation requires a URL and source quotation")
             if local:
                 receipt, text = local
-                if " ".join(clean["quote"].split()) not in " ".join(text.split()):
-                    raise PipelineError("Corrected citation quotation absent from frozen source paper")
+                if not contains(text, clean["quote"]):
+                    raise PipelineError(AnchorResolver(text).diagnostic(
+                        f"citation row {index + 1}", clean["quote"], label="corrected source quotation"))
                 fetches[url] = receipt
             elif hosts and citation_host(url) not in hosts:
                 raise PipelineError(f"Citation host absent from fetch record: {url}")
@@ -956,6 +1246,8 @@ def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None
             clean["status"] = "UNVERIFIABLE"
             if url and clean["quote"].strip():
                 sources.setdefault(url, []).append((index, manuscript_locators(passage)))
+        elif classification := source_problem(row):
+            clean["problem"] = classification
         return clean
 
     def row_error(index, error):
@@ -1001,7 +1293,7 @@ def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None
             # Identify an unlabelled bibliography entry by its printed text.
             key = ((match[1] or match[2]).strip() if match else "") or source[start:stop].strip()
             empty_entries.append((first, last, missing_row(key, "", first, column, len(lines[first - 1]))))
-    missing = check_result_coverage(lines, keys, rows, passages, citations, empty_entries)
+    missing = [] if scoped else check_result_coverage(lines, keys, rows, passages, citations, empty_entries)
     # Keep final URLs for comparison. Release each source body after checking its quotes.
     targets = {}
 
@@ -1045,9 +1337,9 @@ def validate_citations(rows, source, disallowed, logged_hosts=(), lean_refs=None
         candidates = [(i, locators) for i, locators in candidates if "reason" not in citations[i]]
         if not candidates:
             continue
-        normalized = " ".join(retrieve(url, candidates[0][0]).split())
+        matcher = AnchorResolver(retrieve(url, candidates[0][0]))
         for index, locators in candidates:
-            if " ".join(citations[index]["quote"].split()) in normalized:
+            if matcher.matches(citations[index]["quote"]):
                 quoted.append((index, locators))
     for index, locators in quoted:
         row = citations[index]
@@ -1150,12 +1442,13 @@ def correction_blockers(history):
     if CITATIONS in history[-1][1]["hashes"]:
         for row in read_record(directory / "inputs" / CITATIONS)["citations"]:
             if "reference" in row and not row["reference"].startswith("unbound-row-"):
-                line, start, end, _ = reference_span(row["reference"])
+                line, start, end, _ = reference_span(row.get("coordinates", row["reference"]))
                 references.setdefault(line - 1, []).append((start, end))
     resolved_repairs = set()
     delta = directory / "delta/result.json"
     if delta.is_file():
-        resolved_repairs = {r["id"] for r in read_record(delta)["result"]["findings"] if r["resolved"]}
+        from review_revision import saved_delta_findings
+        resolved_repairs = {r["id"] for r in saved_delta_findings(directory) if r["resolved"]}
     blockers = []
     for path, state, rulings in history:
         if CITATIONS not in state["hashes"]:
@@ -1176,7 +1469,7 @@ def correction_blockers(history):
             resolved.difference_update(r["id"] for r in rulings if r.get("origin") == "adjudicator")
         for row in corrections:
             if "reference" in row:
-                line, start, end, locator = reference_span(row["reference"])
+                line, start, end, locator = reference_span(row.get("coordinates", row["reference"]))
             else:
                 line, locator = row["line"], ""
                 start = lines[line - 1].index(row["passage"])

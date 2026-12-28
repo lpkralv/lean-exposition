@@ -9,3 +9,8 @@ For each defect, quote the manuscript at its line number and cite the Lean file,
 Return a report beginning with PROOF CORRECT, PROOF HAS A FIXABLE GAP or PROOF WRONG. Explain the verdict and list the claims you checked, including evidence for the central step. Reserve PROOF CORRECT for an argument you could verify throughout.
 
 End with a findings list. Give every actionable finding a separate line starting with F1:, F2:, and so on. Include the manuscript line, quoted text and supporting evidence in each entry. If there are none, write NO FINDINGS on its own line.
+
+Propose repairs at their structural destination. Put hypotheses in the statement,
+qualifiers and checking disclosures in notes or footnotes, and glosses at first
+use in one clause. Set long formulas in displays. Edit the abstract only to
+change the result statement. Use a line-anchored addition only for one clause.

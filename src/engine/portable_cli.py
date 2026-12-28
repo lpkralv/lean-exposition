@@ -20,12 +20,15 @@ import owner_interview
 
 from model_profiles import PROFILES, profile_toml
 from model_config import BACKEND_FAMILIES, ModelConfig
-from attempts import backend_status
+from manuscript_layout import SOURCES_ONLY_DAGGERS, UNCITED_ONLY_DAGGERS
+from run_pipeline import HARDEST_STEP_CHECKS
+from attempts import FamilyBudget, backend_status
 from estimate import show_estimate_summary, show_estimate_details
 from portable_build import PortablePipeline, build_inputs, walk_files, write_json
 from build_and_plan import cache_paths
 from review_revision import checked_disposition, receipt_notice, review
-from run_pipeline import Config, HERE, ORDER, PipelineError, declaration_names, read_record, target_lock
+from run_pipeline import CONCORDANCE, Config, HERE, ORDER, PipelineError, declaration_names, read_record, target_lock
+import survey
 
 
 def state_directory(override=None):
@@ -93,6 +96,8 @@ def target_fields(plan, run):
         fields["audience"] = plan["audience"]
     if plan.get("main_theorem"):
         fields["main_theorem"] = plan["main_theorem"]
+    if plan.get("proof_source"):
+        fields["proof_source"] = plan["proof_source"]
     return fields
 
 
@@ -136,7 +141,19 @@ def create_plan(args, state):
     if args.review_workflow and not args.legacy_workflow:
         raise PipelineError("Use --legacy-workflow to reproduce an earlier feature selection")
     features = set(args.review_workflow or []) if args.legacy_workflow else set(FEATURES)
-    if args.legacy_workflow and args.max_rounds != 3:
+    if not args.legacy_workflow:
+        plan["settling_policy"] = 7
+    plan["concordance"] = CONCORDANCE
+    plan["worked_examples"] = True
+    plan["release_layout"] = "skipped" if args.skip_layout else "required"
+    if args.proof_source:
+        plan["proof_source"] = args.proof_source
+    if args.front_matter:
+        table = tomllib.loads(args.front_matter.read_text(encoding="utf-8"))
+        if "front_matter" not in table:
+            raise PipelineError("--front-matter must supply a [front_matter] table")
+        plan["front_matter"] = table["front_matter"]
+    if args.legacy_workflow and args.max_rounds is not None:
         raise PipelineError("--max-rounds is for new workflows")
     if args.owner_decisions or owner.FEATURE in features:
         raw = args.owner_decisions.read_bytes() if args.owner_decisions else review_history.encoded(owner.form())
@@ -151,16 +168,23 @@ def create_plan(args, state):
         plan["audience"] = audience or args.audience
     if features:
         plan["review_workflow"] = review_history.workflow(features, plan.get("owner_decisions"),
-                                                          None if args.legacy_workflow else args.max_rounds)
+                                                          None if args.legacy_workflow else args.max_rounds,
+                                                          settling=not args.legacy_workflow,
+                                                          accept_limitations=not args.legacy_workflow and args.accept_limitations,
+                                                          convergence=not args.legacy_workflow)
     if args.coverage_index:
         plan["coverage_index"] = str(args.coverage_index.resolve())
     if not plan["target"][0].isalnum():
         plan["target"] = "theorem-" + plan["target"]
     fields = target_fields(plan, run) | {
         "models_file": "models.toml",
-        "max_gate_rounds": args.max_fix_rounds,
-        "steps": ORDER[:ORDER.index("credits") + 1],
+        "steps": tuple(step for step in ORDER[:ORDER.index("credits") + 1]
+                       if step not in {"rewrite", "claimcheck"} or not args.legacy_workflow),
     }
+    if not args.legacy_workflow:
+        fields.update({SOURCES_ONLY_DAGGERS: True, UNCITED_ONLY_DAGGERS: True, HARDEST_STEP_CHECKS: True})
+    if args.max_fix_rounds is not None:
+        fields["max_gate_rounds"] = args.max_fix_rounds
     if plan["profile"] == "mixed":
         # Release citation verification shares the literature assignment. Keep
         # the drafting scope and citation checks on the checker backend too.
@@ -177,7 +201,8 @@ def create_plan(args, state):
         raise PipelineError("Set routing and refuse_api_key in the selected --models file")
     if args.models:
         routing = args.models.read_bytes().decode("utf-8")
-    Config(fields, run, ModelConfig(tomllib.loads(routing)), allow_worktree=explicit)
+    Config(fields | {"front_matter": plan.get("front_matter"), "gate_convergence": review_history.converging(plan)}, run,
+           ModelConfig(tomllib.loads(routing)), allow_worktree=explicit)
     plan["models_sha256"] = review_history.sha(routing.encode())
     run.mkdir(mode=0o700, parents=True)
     if owner.FEATURE in features:
@@ -188,6 +213,9 @@ def create_plan(args, state):
     target = "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in fields.items())
     for step, settings in overrides.items():
         target += f'[overrides.{step}]\nlevel = "{settings["level"]}"\n'
+    if "front_matter" in plan:
+        target += '\n[front_matter]\n' + "".join(
+            f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in plan["front_matter"].items())
     (run / "target.toml").write_text(target, encoding="utf-8")
     if "review_workflow" in plan:
         review_history.seal(run, plan)
@@ -207,12 +235,15 @@ def load_run(run):
     data = tomllib.loads((run / "target.toml").read_text())
     if any(data.get(k) != v for k, v in target_fields(plan, run).items()):
         raise PipelineError("Generated target identity and paths changed. Use plan to select a new root.")
+    if "front_matter" in plan and data.get("front_matter") != plan["front_matter"]:
+        raise PipelineError("Front matter differs from the plan. Start a new run to change it.")
     if data.get("interfaces"):
         raise PipelineError("Released interfaces require the legacy target runner")
     if "models_sha256" in plan and (data.get("models_file") != "models.toml" or
             review_history.sha(review_history.contained(run, run / "models.toml").read_bytes()) != plan["models_sha256"]):
         raise PipelineError("Model configuration differs from the plan and estimate")
-    cfg = Config(data, run, allow_worktree=plan.get("explicit_state", False))
+    cfg = Config(data | {"gate_convergence": review_history.converging(plan)}, run,
+                 allow_worktree=plan.get("explicit_state", False))
     # Only the fixed build directory belonging to this run may be replaced.
     if cfg.tool != run / "build" or cfg.work != run / "jobs":
         raise PipelineError(f"Run directories must stay inside {run}")
@@ -300,12 +331,20 @@ def show_status(pipeline):
             print(f"  {origin['type']} manuscript: {origin['path']} (SHA-256 {origin['sha256']})")
         for name, slot in state["slots"].items():
             print(f"  {name}: {slot['status']} ({slot['engine']['family']})")
+    from review_settling import enabled as settled, stalled
+    rounds = sorted((p for p in root.glob("v*/round.json")), key=lambda p: int(p.parent.name[1:]))
+    active = read_record(rounds[-1]) if rounds else pipeline.plan
+    if settled(active) or (root / f"policy-upgrade-v{active.get('version', 0)+1}.json").is_file():
+        print("Settling review policy: 7")
+    if current and stalled(current, read_record(root / f"v{current['version']-1}/disposition.json"), root=root):
+        print("Convergence stopped. Qualify named items, repair with --resume-after-repair, or stop.")
     if limit := pipeline.plan.get("review_workflow", {}).get("max_rounds"):
         print(f"Version limit: {limit}")
     if current:
         from review_parking import would_park
         print(f"Review {current['status']}: {root / current['manuscript']}")
-        if current["status"] == "ready for owner" and "max_rounds" in pipeline.plan.get("review_workflow", {}):
+        if current["status"] == "ready for owner" and (review_history.converging(pipeline.plan)
+                or "max_rounds" in pipeline.plan.get("review_workflow", {})):
             from package_export import approval_target, owner_decision
             _, identity, _ = approval_target(root, current)
             print(f"Disposition SHA-256: {identity['disposition_sha256']}")
@@ -333,17 +372,23 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     backends = commands.add_parser("backends", help="check local provider logins without a model call")
     commands.add_parser("owner-decisions-form", help="print a blank JSON owner form")
+    survey.add_command(commands)
     plan_parser = commands.add_parser("plan", help="build the local evidence and save a run")
     plan_parser.add_argument("--legacy-workflow", action="store_true", help="reproduce an old run's workflow at plan creation")
-    plan_parser.add_argument("--max-rounds", type=positive, default=3, help="maximum manuscript review versions (default: 3)")
+    plan_parser.add_argument("--no-accept-limitations", dest="accept_limitations", action="store_false",
+                             help="require repairs for eligible limitations")
+    plan_parser.add_argument("--max-rounds", type=positive, help="optional maximum manuscript review versions")
     plan_parser.add_argument("--review-workflow", action="append", choices=FEATURES,
                              help="select an earlier opt-in feature with --legacy-workflow (repeatable)")
+    plan_parser.add_argument("--skip-layout", action="store_true", help="record an explicit release layout opt-out")
+    plan_parser.add_argument("--front-matter", type=Path, metavar="TOML", help="freeze a [front_matter] table for this paper")
     plan_parser.add_argument("--owner-decisions", type=Path, help="freeze this private owner form at planning")
     plan_parser.add_argument("--project", type=Path, default=Path.cwd())
     plan_parser.add_argument("--root", required=True, action="append")
     plan_parser.add_argument("--module")
     plan_parser.add_argument("--main-theorem")
     plan_parser.add_argument("--audience", help="intended reader of the exposition")
+    plan_parser.add_argument("--proof-source", help="factual introduction sentence naming the source proof and its authors")
     plan_parser.add_argument("--coverage-index", type=Path)
     plan_parser.add_argument("--standing-report", type=Path)
     plan_parser.add_argument("--allow-dependency-build", action="store_true")
@@ -360,14 +405,54 @@ def main(argv=None):
     for backend in BACKEND_FAMILIES:
         for field in ("model", "effort"):
             plan_parser.add_argument(f"--{backend}-{field}", help=f"{backend} {field} override")
-    plan_parser.add_argument("--max-fix-rounds", type=nonnegative, default=2)
+    plan_parser.add_argument("--max-fix-rounds", type=nonnegative, help="optional maximum draft gate fix rounds")
     plan_parser.add_argument("--calibrate", action="store_true",
                              help="use comparable attempts from this run for local forecasts")
     preview = commands.add_parser("estimate", help="refresh local evidence and remaining forecast")
+    preview.add_argument("--source-editions", "--references", type=nonnegative, default=1,
+                         help="distinct source editions per review round (use the reference count as an upper bound)")
     run_parser = commands.add_parser("run", help="resume the selected pipeline stages")
+    run_parser.add_argument("--upgrade-drafting", action="store_true",
+                            help="record the 13z8 drafting upgrade and verify reusable build and step outputs")
     run_parser.add_argument("--force", choices=ORDER, action="append", default=[])
+    for sub in (run_parser, preview):
+        sub.add_argument("--from", dest="start", choices=ORDER, help="start at a saved drafting stage")
+        sub.add_argument("--reader-report", type=Path, action="append", default=[],
+                         help="text or Markdown feedback for revise (repeatable)")
+        sub.add_argument("--reviewed-manuscript", type=Path,
+                         help="draft referred to by the reader reports when it differs from the revision input")
+        sub.add_argument("--revise-from-reviewed", action="store_true",
+                         help="use the reviewed manuscript as the revision input and use only the supplied reports")
+    auto = commands.add_parser("auto", help="resume drafting and automatic release review")
+    auto.add_argument("--no-dispatch", action="store_true", help="stop before provider login or admission")
+    auto.add_argument("--source-pdf", type=Path)
+    auto.add_argument("--citefinal-editor-note", type=Path, help="stage local prose requests for citefinal and its recheck")
+    auto.add_argument("--resume-after-citefinal", action="store_true",
+                      help="verify and reuse a completed citation recheck before credits and review")
+    run_parser.add_argument("--citefinal-editor-note", type=Path, help="stage local prose requests for citefinal and its recheck")
+    auto.add_argument("--manuscript", type=Path, help="adopt a first manuscript for an undrafted plan")
+    auto.add_argument("--preferences", type=Path, help="completed batched owner preference form")
     review_parser = commands.add_parser("review", help="review, adjudicate and recheck the versioned exposition")
+    for command in (auto, review_parser):
+        command.add_argument("--reviser-slot", choices=("journal-1", "journal-2"),
+                             help="pin the run's writer for new repairs to a journal assignment")
+    review_parser.add_argument("--upgrade-policy", choices=[7], type=int, help="record settling review at the next version")
+    review_parser.add_argument("--candidate-ruling", type=Path, help="signed owner form for this policy-7 revision")
+    review_parser.add_argument("--repair-locators", type=Path, help="JSON repair locations for this policy-7 revision")
+    review_parser.add_argument("--preflight", action="store_true", help="check repair completeness and convergence locally")
+    review_parser.add_argument("--resume-after-repair", action="store_true", help="acknowledge the guard and submit a repaired candidate")
     versions = review_parser.add_mutually_exclusive_group()
+    versions.add_argument("--upgrade-citations", choices=[1], type=int,
+                          help="record a local citation parser upgrade on the held round")
+    versions.add_argument("--pin-sources", type=Path, metavar="MANUSCRIPT",
+                          help="build and record a pinned bibliography source pack without model calls")
+    review_parser.add_argument("--cached-sources-only", action="store_true",
+                               help="use cached sources and record unresolved works as unfetched")
+    review_parser.add_argument("--repin-pending", action="store_true",
+                               help="publish a successor for pending records in a sealed source pack")
+    review_parser.add_argument("--source-leads", type=Path, metavar="JSON",
+                               help="source leads by bibliography key (absolute local paths allowed with --repin-pending)")
+    versions.add_argument("--final-read", action="store_true", help="request one final full read on ready bytes")
     versions.add_argument("--manuscript", type=Path, help="adopt external Markdown as the first version")
     review_parser.add_argument("--amend-owner-decisions", type=Path, help="supersede named answers with this revision")
     credits = review_parser.add_mutually_exclusive_group()
@@ -375,6 +460,8 @@ def main(argv=None):
     review_parser.add_argument("--authorship", metavar="TEXT", help="owner-supplied authorship line for generated credits")
     credits.add_argument("--credits-heading", metavar="TEXT", help="level-2 heading for manuscript credits")
     review_parser.add_argument("--source-pdf", type=Path, help="freeze a source PDF tracked at HEAD in a GitHub checkout")
+    review_parser.add_argument("--layout", type=Path, metavar="TEX",
+                               help="check and compile a supplied layout instead of calling the layout writer")
     review_parser.add_argument("--focus", type=Path, help="freeze a note for every release reader")
     review_parser.add_argument("--retry-editorial", action="store_true", help="retry a failed editorial reply or a pending adjudication with repair holds")
     versions.add_argument("--retry-evidence", action="store_true", help="rerun evidence and release gates on the parked manuscript")
@@ -384,9 +471,22 @@ def main(argv=None):
     review_parser.add_argument("--attest", help="operator attestation that the log reviewed this exact packet")
     versions.add_argument("--owner-ruling", type=Path, help="apply YAML or JSON decisions to held findings")
     versions.add_argument("--revision", type=Path, help="submit edited Markdown as a new review version")
-    for sub in (plan_parser, run_parser, review_parser):
-        sub.add_argument("--call-cap", type=nonnegative, help="total provider attempts for this run ID")
+    layout = commands.add_parser("layout", help="prepare or run an invariant pdfLaTeX layout pass")
+    layout.add_argument("--manuscript", type=Path, required=True)
+    layout.add_argument("--out", type=Path, required=True)
+    layout_mode = layout.add_mutually_exclusive_group()
+    layout_mode.add_argument("--write", action="store_true", help="call the configured writer and compile its verified LaTeX")
+    layout_mode.add_argument("--check", type=Path, metavar="FILE", help="check a supplied Markdown or LaTeX layout")
+    for sub in (plan_parser, run_parser, review_parser, auto, layout):
+        budget = sub.add_mutually_exclusive_group()
+        budget.add_argument("--call-cap", type=nonnegative, help="optional total provider attempts, including prior calls")
+        if sub is not plan_parser:
+            budget.add_argument("--no-call-cap", action="store_true", help="clear a saved total call cap")
         sub.add_argument("--time-cap", type=nonnegative, help="model dispatch window in seconds per invocation")
+    for sub in (auto, run_parser, review_parser, layout):
+        for backend in BACKEND_FAMILIES:
+            sub.add_argument(f"--{backend}-call-cap", type=nonnegative,
+                             help=f"maximum {backend.title()} calls started in this invocation")
     shadow = commands.add_parser("history-shadow", help="project a frozen legacy run in a separate offline copy")
     shadow.add_argument("--citation-inventory", action="store_true", help="inventory historical citation ledgers offline")
     shadow.add_argument("--owner-decisions", type=Path, help="evaluate a plan-time form in the offline copy")
@@ -407,12 +507,16 @@ def main(argv=None):
     export.add_argument("--public-url", action="append", default=[], metavar="URL",
                         help="include this verified public link in a reading copy (repeatable)")
     export.add_argument("--replace", action="store_true", help="replace a previously exported bundle")
-    for sub in (preview, run_parser, review_parser, status, export, shadow, approval):
+    export.add_argument("--check-layout", type=Path, metavar="FILE", help="require an invariant layout against the reviewed manuscript")
+    for sub in (preview, run_parser, auto, review_parser, layout, status, export, shadow, approval):
         sub.add_argument("run_id")
     for sub in commands.choices.values():
         sub.add_argument("--state-dir", type=Path, default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
+        if args.command == "survey":
+            survey.run(args)
+            return 0
         if args.command == "owner-decisions-form":
             print(json.dumps(owner.form(), indent=2, ensure_ascii=False))
             return 0
@@ -435,29 +539,112 @@ def main(argv=None):
             return 0
         plan, pipeline = load_run(run)
         history = nullcontext()
-        if review_history.has_history(plan) and args.command in {"plan", "run", "estimate", "review", "export"}:
+        if review_history.has_history(plan) and args.command in {"plan", "run", "auto", "estimate", "review", "export", "layout"}:
             command = shlex.join(["lean-exposition", *(sys.argv[1:] if argv is None else map(str, argv))])
-            history = review_history.invocation(run, plan, pipeline.run_lock(), command, getattr(args, "call_cap", None))
+            history = review_history.invocation(run, plan, pipeline.run_lock(), command, getattr(args, "call_cap", None),
+                                                uncapped=getattr(args, "no_call_cap", False))
         with history:
-            execute(args, state, run, plan, pipeline)
+            try:
+                execute(args, state, run, plan, pipeline)
+            finally:
+                if args.command in {"run", "auto", "review"} and not getattr(args, "preflight", False):
+                    from attempts import Attempts
+                    ledger = getattr(pipeline, "review_ledger", None) or getattr(pipeline, "attempts", None)
+                    spent = (len(ledger.all_records()) if isinstance(ledger, Attempts)
+                             else review_history.budget(run, None)["spent"])
+                    print(f"Calls used: {spent}.", flush=True)
     except (PipelineError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        if args.command in {"run", "auto"} and "run" in locals() and run.is_dir():
+            command = getattr(locals().get("pipeline"), "resume_command", None)
+            if not command:
+                command = shlex.join(["lean-exposition", *(sys.argv[1:] if argv is None else map(str, argv))])
+            parser.exit(1, f"lean-exposition: {error}\nSaved work is in {run}. After addressing this, run {command}\n")
         parser.exit(1, f"lean-exposition: {error}\n")
     return 0
 
 
 def execute(args, state, run, plan, pipeline):
-    resume = "review" if args.command == "review" else "run"
+    pipeline.continue_editorial = args.command in {"run", "auto"}
+    if args.command in {"auto", "review", "estimate"}:
+        from release_review import panel
+        from revisers import assigned
+        path = run / "reviser-slot.json"
+        requested = getattr(args, "reviser_slot", None)
+        slot = requested or read_record(path).get("slot")
+        if slot:
+            from review_parking import evidence_root
+            root = evidence_root(run / "release-review", plan)
+            latest = max(root.glob("v*/round.json"), key=lambda p: int(p.parent.name[1:]), default=None)
+            slots = read_record(latest)["slots"] if latest else panel(pipeline.config)
+            pipeline.reviser_slot = assigned(slots, slot)
+            from review_collateral import checker
+            checker(dict(slots=slots), slot)
+            if requested and not getattr(args, "no_dispatch", False):
+                with pipeline.run_lock():
+                    review_history.publish(run, path, json.dumps(dict(slot=slot)).encode())
+    caps = {backend: cap for backend in BACKEND_FAMILIES
+            if (cap := getattr(args, f"{backend}_call_cap", None)) is not None}
+    if caps:
+        pipeline.family_budget = FamilyBudget(caps)
+    resume = args.command if args.command in {"auto", "review"} else "run"
     resume_args = ["lean-exposition", resume, run.name]
+    if getattr(args, "no_call_cap", False):
+        resume_args.append("--no-call-cap")
+    elif getattr(args, "call_cap", None) is not None:
+        resume_args.extend(["--call-cap", str(args.call_cap)])
+    if note := getattr(args, "citefinal_editor_note", None):
+        pipeline.citefinal_editor_note = note.resolve()
+        resume_args.extend(["--citefinal-editor-note", str(note.resolve())])
+    if args.command == "auto":
+        if args.no_dispatch:
+            resume_args.append("--no-dispatch")
+        if args.resume_after_citefinal:
+            resume_args.append("--resume-after-citefinal")
+        for key in ("source_pdf", "manuscript", "preferences"):
+            if path := getattr(args, key):
+                resume_args.extend(["--" + key.replace("_", "-"), str(path.resolve())])
+    if caps:
+        resume_args.extend(pipeline.family_budget.options())
+    if args.command in {"run", "estimate"}:
+        if args.start:
+            resume_args.extend(["--from", args.start])
+        for report in args.reader_report:
+            resume_args.extend(["--reader-report", str(report.resolve())])
+        if args.reviewed_manuscript:
+            resume_args.extend(["--reviewed-manuscript", str(args.reviewed_manuscript.resolve())])
+        if args.revise_from_reviewed:
+            resume_args.append("--revise-from-reviewed")
+        if getattr(args, "upgrade_drafting", False):
+            resume_args.append("--upgrade-drafting")
     if plan.get("explicit_state"):
         resume_args.extend(["--state-dir", str(state)])
+    pipeline.resume_command = shlex.join(resume_args)
     run_info = f"Run ID: {run.name}\nRun directory: {run}\nResume: {shlex.join(resume_args)}"
-    if args.command != "plan":
+    if args.command != "plan" and not getattr(args, "preflight", False):
         print(run_info, flush=True)
     pipeline.preview = args.command in {"plan", "estimate"}
-    if args.command in {"run", "review"}:
+    if args.command in {"run", "auto", "review", "layout"}:
         pipeline.budget_updates = {key: getattr(args, key) for key in ("call_cap", "time_cap")
                                    if getattr(args, key) is not None}
-    if args.command == "approve-release":
+        if args.no_call_cap:
+            pipeline.budget_updates["call_cap"] = None
+    if args.command in {"auto", "review"} and not getattr(args, "preflight", False):
+        from release_review import panel
+        from review_parking import evidence_root
+        root = evidence_root(run / "release-review", plan)
+        latest = max(root.glob("v*/round.json"), key=lambda p: int(p.parent.name[1:]), default=None)
+        if latest is None:
+            print(f"Release review estimate: {len(panel(pipeline.config))} first-round reader calls, "
+                  "plus citation verification and adjudication. Repairs and layout are conditional.", flush=True)
+        else:
+            slots = read_record(latest)["slots"]
+            remaining = sum(slot.get("status") != "complete" for slot in slots.values())
+            print(f"Release review estimate: {remaining} reader calls pending in {latest.parent.name}. "
+                  "A new round, citation verification, adjudication and layout are conditional.", flush=True)
+    if args.command == "auto":
+        from auto_release import drive
+        drive(pipeline, args)
+    elif args.command == "approve-release":
         from package_export import approve_release
         with pipeline.run_lock():
             approve_release(pipeline, args)
@@ -465,15 +652,74 @@ def execute(args, state, run, plan, pipeline):
         from package_export import export_bundle
         with pipeline.run_lock():
             export_bundle(pipeline, args)
+    elif args.command == "layout":
+        from layout_stage import stage
+        with pipeline.run_lock():
+            stage(pipeline, args)
+    elif args.command == "review" and args.repin_pending and (not args.pin_sources or not args.source_leads
+                                                               or args.cached_sources_only):
+        raise PipelineError("--repin-pending requires --pin-sources and --source-leads without --cached-sources-only")
+    elif args.command == "review" and args.pin_sources:
+        from collections import Counter
+        from citation_sources import build, leads_from_round, repin
+        supplied = read_record(args.source_leads) if args.source_leads else {}
+        with pipeline.run_lock():
+            if args.repin_pending:
+                records = repin(pipeline.run_dir, args.pin_sources, leads=supplied,
+                                disallowed=pipeline.config.disallowed_hosts)
+            else:
+                leads = leads_from_round(pipeline.run_dir)
+                for key, urls in supplied.items():
+                    leads[key] = list(dict.fromkeys([*leads.get(key, []), *urls]))
+                records = build(pipeline.run_dir, args.pin_sources, offline=args.cached_sources_only,
+                                leads=leads, disallowed=pipeline.config.disallowed_hosts)
+        print(dict(Counter(row["status"] for row in records.values())))
+    elif args.command == "review" and args.upgrade_citations:
+        from citation_upgrade import record_upgrade
+        with pipeline.run_lock():
+            current = record_upgrade(pipeline.run_dir / "release-review", pipeline.config.settings("lit"))
+        print(f"v{current['version']} {current['status']}: {len(current['blockers'])} blockers, "
+              f"{len(current['obligations'])} obligations")
     elif args.command == "review":
         review(pipeline, args.revision, args.manuscript, args.focus, args.credits_heading, args.owner_ruling,
                source_pdf=args.source_pdf, generate_credits=args.generate_credits, authorship=args.authorship,
                import_reply=args.import_reply, attempt=args.attempt, attest=args.attest, retry_citations=args.retry_citations,
-               retry_editorial=args.retry_editorial, retry_evidence=args.retry_evidence, amend=args.amend_owner_decisions)
+               upgrade_policy=args.upgrade_policy, preflight=args.preflight, candidate_ruling=args.candidate_ruling, repair_locators=args.repair_locators, final_read=args.final_read,
+               resume_after_repair=args.resume_after_repair, retry_editorial=args.retry_editorial, retry_evidence=args.retry_evidence, amend=args.amend_owner_decisions)
+        if not any((args.preflight, args.upgrade_policy and not args.revision, args.import_reply)):
+            from layout_stage import finish_review
+            finish_review(pipeline, args.layout)
+            if pipeline.plan.get("settling_policy") == 7:
+                from review_parking import evidence_root
+                from review_revision import checked_disposition
+                with pipeline.run_lock():
+                    root = evidence_root(run / "release-review", plan)
+                    if pointer := checked_disposition(root):
+                        heading = f"Review v{pointer['version']} {pointer['status']}."
+                        note = (heading + "\n\nSee SUMMARY.md for the current manuscript and disposition.\n"
+                                "See ISSUES.md for any open findings.\n")
+                        review_history.publish(run, run / "STOP.md", note.encode())
     elif args.command == "status":
         show_status(pipeline)
     elif args.command in {"run", "estimate"}:
         steps = pipeline.config.steps
+        if args.start:
+            if args.start not in steps:
+                raise PipelineError("--from must name a stage selected in this plan")
+            steps = [step for step in steps if ORDER.index(step) >= ORDER.index(args.start)]
+            pipeline.config.steps = steps
+            pipeline.draft_start = args.start
+        if args.reviewed_manuscript and not args.reader_report:
+            raise PipelineError("--reviewed-manuscript needs at least one --reader-report")
+        if args.revise_from_reviewed and not args.reviewed_manuscript:
+            raise PipelineError("--revise-from-reviewed needs --reviewed-manuscript and --reader-report")
+        if args.reader_report and "revise" not in steps:
+            raise PipelineError("--reader-report needs the revise stage")
+        if args.reader_report:
+            pipeline.requested_reader_reports = (args.reader_report, args.reviewed_manuscript, args.revise_from_reviewed)
+        pipeline.upgrade_drafting = getattr(args, "upgrade_drafting", False)
+        if pipeline.upgrade_drafting and "build-and-plan" in args.force:
+            raise PipelineError("--upgrade-drafting and --force build-and-plan are mutually exclusive")
         if set(getattr(args, "force", ())) - {"build-and-plan", *steps}:
             raise PipelineError("--force must name a selected step")
         # The selected module may now live under a different Lake srcDir.
@@ -485,6 +731,13 @@ def execute(args, state, run, plan, pipeline):
             report = read_record(run / "estimate.json")
             show_estimate_summary(report)
             show_estimate_details(report)
+            if (plan.get("settling_policy") == 7 and "release_layout" in plan
+                    and all(engine.backend != "template" for group in pipeline.config.models.release.values()
+                            for engine in group)):
+                from estimate import end_to_end, show_end_to_end
+                report["end_to_end"] = end_to_end(pipeline, report, args.source_editions)
+                write_json(run / "estimate.json", report)
+                show_end_to_end(report["end_to_end"])
     else:
         with (run / "planning.log").open("w") as log, redirect_stdout(log):
             pipeline.run(["build-and-plan"])
@@ -493,6 +746,9 @@ def execute(args, state, run, plan, pipeline):
             print("Roots: " + ", ".join(plan["roots"]))
         print(plan["statement"])
         print(f"Intended reader: {pipeline.config.audience}")
+        if not pipeline.proof_source():
+            print("Who proved the theorem, and where is the source proof? Supply --proof-source when planning, "
+                  "or give a Source field in an editor's note.")
         report = read_record(run / "estimate.json")
         show_estimate_summary(report)
         print(run_info)

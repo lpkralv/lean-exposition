@@ -4,12 +4,12 @@ import json
 import os
 import subprocess
 
-from model_config import PipelineError
+from model_config import RunPaused
 
 
 def claude_login(cwd, role, refuse_api_key=True):
     if refuse_api_key and os.environ.get("ANTHROPIC_API_KEY"):
-        raise PipelineError(f"{role}: unset ANTHROPIC_API_KEY to use the Claude subscription login")
+        raise RunPaused(f"{role}: unset ANTHROPIC_API_KEY to use the Claude subscription login")
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))
            and key not in {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_SIMPLE"}}
@@ -24,7 +24,7 @@ def claude_login(cwd, role, refuse_api_key=True):
     if (auth.returncode or not isinstance(status, dict) or status.get("loggedIn") is not True
             or (refuse_api_key and status.get("authMethod") != "claude.ai")):
         login = "subscription" if refuse_api_key else "provider"
-        raise PipelineError(f"{role}: Claude requires a local {login} login. Run claude auth login.")
+        raise RunPaused(f"{role}: Claude requires a local {login} login. Run claude auth login.")
     return env
 
 
@@ -50,5 +50,5 @@ def codex_login(cwd, refuse_api_key=True):
             return env
     if auth.returncode or not any(line.strip().startswith(prefixes) for line in lines):
         login = "ChatGPT" if refuse_api_key else "Codex"
-        raise PipelineError(f"Codex requires a local {login} login. Run codex login.")
+        raise RunPaused(f"Codex requires a local {login} login. Run codex login.")
     return env

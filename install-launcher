@@ -4,4 +4,4 @@ set -eu
 bin_dir=${1:-"$HOME/.local/bin"}
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 mkdir -p "$bin_dir"
-ln -s "$root/bin/lean-exposition" "$bin_dir/lean-exposition"
+ln -s "$root/scripts/lean-exposition" "$bin_dir/lean-exposition"

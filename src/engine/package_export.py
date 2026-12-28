@@ -11,10 +11,11 @@ import re
 from urllib.parse import unquote, urlsplit
 
 import owner_decisions as owner
+from attempts import FAKE_LEDGER
 from bundle import LEFTOVER_RE, MANIFEST, sha256, write_bundle
 from release_review import CITATIONS, DEFAULT_CREDITS_HEADING, expected_slots, manuscript_credits, report_matches_manuscript
 from review_revision import checked_disposition
-from run_pipeline import AXIOM_LOG, HERE, PipelineError, overlaps, read_record
+from run_pipeline import AXIOM_LOG, CONCORDANCE, HERE, PipelineError, overlaps, read_record
 
 
 def encoded(record):
@@ -31,7 +32,7 @@ def checked_bytes(path, root, digest=None):
 
 
 # Access to an arbitrary repository or sharing link cannot be inferred from its host.
-LINK = re.compile(r"""(?:\b[a-z][a-z0-9+.-]*://|(?<![:/\w])//(?=[\w\[])|\bmailto:|\bgit@)[^\s<>"'`\]]+""", re.I)
+LINK = re.compile(r"""(?:\b[a-z][a-z0-9+.-]*://|(?<![:/\w])//(?=[\w\[])|\bmailto:|\bgit@)[^\s<>{}"'`\]]+""", re.I)
 SECRET = re.compile(r"-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{16,}|"
                     r"github_pat_\w+|AKIA[A-Z0-9]{16})\b|(?:api[_-]?key|access_token)[\"']?\s*[:=]\s*[\"']?\S+", re.I)
 
@@ -61,6 +62,8 @@ def public_url(url, approved):
 
 def inspect_public(out, approved, private):
     for name, data in out.items():
+        if name == "layout/paper.pdf":
+            continue  # The public text is inspected in paper.tex.
         content = data.decode("utf-8")
         if name.endswith(".json"):
             # Inspect decoded strings as well (escaped slashes and Unicode in JSON).
@@ -90,16 +93,24 @@ def generation_release_root(root, pointer):
 
 
 def require_current_release(root, pointer):
+    from auto_release import publication_choices_pending, unconfirmed_preferences
     from portable_cli import FEATURES
-    from release_review import REVIEW_POLICY
+    from release_review import REVIEW_POLICY, settling
     for number in range(1, pointer["version"] + 1):
         state = read_record(root / f"v{number}/round.json")
         workflow = state.get("review_workflow", {})
-        if (state.get("review_policy") != REVIEW_POLICY or state.get("findings_format") != 2
-                or set(workflow.get("features", [])) != set(FEATURES) or "max_rounds" not in workflow):
+        if (state.get("review_policy") != (7 if settling.enabled(state) else REVIEW_POLICY) or state.get("findings_format") != 2
+                or set(workflow.get("features", [])) != set(FEATURES)
+                or ("max_rounds" not in workflow and not settling.converging(state))):
             raise PipelineError("Historical evidence is ineligible for current release. Review under a new plan.")
     if pointer != checked_disposition(root) or pointer["status"] != "ready for owner" or pointer["blockers"]:
         raise PipelineError("Current evidence holds release")
+    if pending := unconfirmed_preferences(root.parent):
+        raise PipelineError("Owner confirmation required for publication preferences: " + ", ".join(sorted(pending)))
+    if pending := publication_choices_pending(root.parent, state):
+        raise PipelineError("Confirmed publication preferences need repairs and review: " + ", ".join(sorted(pending)))
+    if pointer.get("layout", {}).get("status") not in {"passed", "skipped"}:
+        raise PipelineError("Release requires a verified layout or a recorded --skip-layout opt-out")
 
 
 def release_files(root, pointer):
@@ -141,7 +152,7 @@ def release_files(root, pointer):
         for slot, role in assignments.items():
             name = prefix + slot + "/report.md"
             reader = state["slots"][slot]
-            if (reader["role"] != role or reader["status"] != "complete"
+            if (reader["role"] != role or reader["status"] != "complete" or reader.get("unavailable")
                     or sha256(report := take(name)) != reader["report_sha256"]
                     or not report_matches_manuscript(report, state["manuscript_sha256"])):
                 raise PipelineError(f"Incomplete reviewer record: {name}")
@@ -149,6 +160,8 @@ def release_files(root, pointer):
                      "inputs/evidence/coverage.json",
                      "inputs/evidence/PROVENANCE.md", f"inputs/evidence/{AXIOM_LOG}"):
             take(prefix + name)
+        if CONCORDANCE in inputs:
+            take(prefix + "inputs/" + CONCORDANCE)
         if state.get("review_policy", 0) >= 2:
             take(prefix + "inputs/" + CITATIONS)
         if prefix + "disposition.json" in hashes:
@@ -160,8 +173,15 @@ def release_files(root, pointer):
         if number > 1:
             take(prefix + "statements.json")
             take(prefix + "DELTA.md")
-    out["CREDITS.md"] = manuscript_credits(out["review/" + pointer["manuscript"]],
-                                          state.get("credits_heading", DEFAULT_CREDITS_HEADING))
+    if state.get("settling_policy") == 7:
+        out["CITATION-NOTE.md"] = take(prefix + "CITATION-NOTE.md")
+    manuscript = out["review/" + pointer["manuscript"]]
+    from front_matter import citation_text
+    from review_layout import report_preflight, review_admission_errors, waivers
+    report_preflight(("Checking and formal language", review_admission_errors(
+        citation_text(manuscript.decode(), state.get("front_matter")), state.get("layout_limits", {}),
+        waivers(root / f"v{pointer['version']}", include_current=True))))
+    out["CREDITS.md"] = manuscript_credits(manuscript, state.get("credits_heading", DEFAULT_CREDITS_HEADING))
     return out
 
 
@@ -191,7 +211,10 @@ def approval_signature(run, path, record, *, create=False):
 
 
 def approve_release(pipeline, args):
+    from release_review import reader_reply_summary
     from review_history import publish
+    if (pipeline.run_dir / FAKE_LEDGER).exists():
+        raise PipelineError("Synthetic rehearsal results cannot be approved for release")
     from review_parking import evidence_root
     root = evidence_root(pipeline.run_dir / "release-review", pipeline.plan)
     pointer = checked_disposition(root)
@@ -203,6 +226,8 @@ def approve_release(pipeline, args):
     if not sys.stdin.isatty() or any(os.environ.get(k) for k in ("LEAN_EXPOSITION_AGENT", "CLAUDECODE", "CODEX_THREAD_ID")):
         raise PipelineError("Owner approval requires an interactive terminal outside an agent session")
     release_files(root, pointer)
+    if summary := reader_reply_summary(path.parent):
+        print(summary, end="", flush=True)
     short = identity["disposition_sha256"][:12]
     if input(f"Retype disposition digest {short} to approve this release: ").strip() != short:
         raise PipelineError("Disposition digest confirmation differs")
@@ -240,6 +265,8 @@ def owner_decision(root, pointer):
 
 def export_bundle(pipeline, args):
     run = pipeline.run_dir
+    if args.purpose == "release" and (run / FAKE_LEDGER).exists():
+        raise PipelineError("Synthetic rehearsal results cannot be exported for release")
     root = run / "release-review"
     from review_parking import evidence_root
     root = evidence_root(root, pipeline.plan)
@@ -265,9 +292,26 @@ def export_bundle(pipeline, args):
         out = release_files(root, pointer)
         manuscript = out["review/" + pointer["manuscript"]]
         version = pointer["version"]
+        if (name := f"review/v{version}/inputs/{CONCORDANCE}") in out:
+            out[CONCORDANCE] = out[name]
         out["review/current.json"] = disposition
         out["owner-approval.json"] = encoded(decision)
+        layout = pointer["layout"]
+        state = read_record(root / f"v{version}/round.json")
+        if layout["status"] == "passed":
+            from layout_stage import ARTIFACTS, evidence_directory
+            folder = evidence_directory(root, state, pointer)
+            for name in (*ARTIFACTS[:2], *((CONCORDANCE,) if state.get("concordance") else ())):
+                source = folder / name
+                out["layout/" + name] = checked_bytes(source, root, layout["artifacts"][str(source.relative_to(root))])
+        out["BUILD-RECORD.json"] = encoded(dict(root=state["root"], lean_revision=state["lean_revision"],
+                                                manuscript_sha256=pointer["manuscript_sha256"], layout=layout))
+        cleanup = run / "CLEANUP.md"
+        if cleanup.is_file():
+            out["RELEASE-NOTES.md"] = checked_bytes(cleanup, run)
         status = "Owner-approved release"
+        status += ("\n\nVerified layout: layout/paper.pdf." if layout["status"] == "passed"
+                   else "\n\nRelease layout skipped by explicit `--skip-layout` opt-out.")
     else:
         rounds = [int(p.name[1:]) for p in root.glob("v*") if re.fullmatch(r"v[1-9]\d*", p.name)]
         version = args.version if args.version is not None else max(rounds, default=None)
@@ -277,6 +321,8 @@ def export_bundle(pipeline, args):
             if record.get("execution", {}).get("status") != "ok" or (credits / ".incomplete").exists():
                 raise PipelineError("Complete the credited draft before exporting a reading copy")
             manuscript = checked_bytes(credits / "assembled.md", run)
+            if side := record.get("concordance"):
+                out[CONCORDANCE] = checked_bytes(credits / CONCORDANCE, run, side["sha256"])
             gate = pipeline.gate_status()
             status = f"Draft reading copy. Internal gate {gate.get('verdict', 'unknown')}. Release review pending."
         else:
@@ -285,6 +331,13 @@ def export_bundle(pipeline, args):
             if state["version"] != version or not re.fullmatch("[0-9a-f]{64}", str(state["manuscript_sha256"])):
                 raise PipelineError(f"Invalid frozen version or digest in {directory}")
             manuscript = checked_bytes(directory / "inputs/manuscript.md", run, state["manuscript_sha256"])
+            if CONCORDANCE in state["hashes"]:
+                out[CONCORDANCE] = checked_bytes(directory / "inputs" / CONCORDANCE, run, state["hashes"][CONCORDANCE])
+            if state.get("settling_policy") == 7 and CITATIONS in state["hashes"]:
+                from review_settling import citation_note
+                ledger = json.loads(checked_bytes(directory / "inputs" / CITATIONS, run, state["hashes"][CITATIONS]))
+                accepted = read_record(directory / "disposition.json").get("accepted", [])
+                out["CITATION-NOTE.md"] = citation_note(ledger["citations"], state.get("auto_review"), accepted).encode()
             status = "Draft reading copy. Release review pending."
             if gate := state.get("internal_gate"):
                 status += f" Internal gate {gate.get('verdict', 'unknown')} ({gate.get('status', 'unknown')})."
@@ -294,7 +347,11 @@ def export_bundle(pipeline, args):
                 status = "Draft reading copy. Release review " + pointer["status"] + "."
                 status += "".join("\n- " + reason for reason in pointer["blockers"])
     if pointer and version == pointer["version"] and pointer.get("qualifications"):
-        status += "\n\n## Qualifications\n\n" + "\n".join("- " + q for q in pointer["qualifications"])
+        notes = [q for q in pointer["qualifications"] if "CITATION-NOTE.md" not in out or not q.startswith("citation/")]
+        if notes:
+            status += "\n\n## Qualifications\n\n" + "\n".join("- " + q for q in notes)
+    if "CITATION-NOTE.md" in out:
+        status += "\n\nSee CITATION-NOTE.md for the source-access qualifications."
     if owner.enabled(pipeline.plan):
         inputs = root / f"v{version}/inputs" if version else None
         state = read_record(inputs.parent / "round.json") if inputs else pipeline.plan
@@ -303,6 +360,34 @@ def export_bundle(pipeline, args):
     digest = sha256(manuscript)
     if args.sha256 is not None and digest != args.sha256:
         raise PipelineError("Requested SHA-256 differs from the selected manuscript")
+    if version is not None and (release or getattr(args, "check_layout", None)):
+        from review_layout import release_blockers, waivers
+        waived = waivers(root / f"v{version}", include_current=True)
+        if release and (blockers := release_blockers(manuscript.decode(), state.get("layout_limits", {}), waived)):
+            raise PipelineError("Release layout checks failed:\n" + "\n".join(blockers))
+    else:
+        waived = ()
+    if layout := getattr(args, "check_layout", None):
+        from layout_stage import verify_candidate
+        from manuscript_layout import round_limits
+        pipeline.check_blind_path("export layout", layout)
+        settings = round_limits(pipeline.config.layout_limits, state if version is not None else None,
+                                plan=pipeline.plan)
+        verify_candidate(manuscript.decode(), layout.read_text(encoding="utf-8"), settings,
+                         pipeline.config.front_matter, waived=waived,
+                         legacy_concordance="concordance" not in (state if version is not None else pipeline.plan))
+    if CONCORDANCE in out:
+        status += f"\n\nFormal source locations are in {CONCORDANCE}."
+    if version is not None:
+        from review_settling import accepting, issues_md, not_converging
+        if release or accepting(state) or (run / "editorial-issues.jsonl").exists():
+            reviewed = pointer if pointer and version == pointer["version"] else read_record(root / f"v{version}/disposition.json")
+            reviewed = reviewed or dict(version=version, manuscript=f"v{version}/inputs/manuscript.md")
+            out["ISSUES.md"] = issues_md(root, reviewed, not_converging(root, version, reviewed)).encode()
+            if "layout/paper.pdf" in out:
+                out["layout/ISSUES.md"] = out["ISSUES.md"]
+    elif (run / "ISSUES.md").is_file():
+        out["ISSUES.md"] = checked_bytes(run / "ISSUES.md", run)
     out["exposition.md"] = manuscript
     label = f"v{version}" if version is not None else "credited draft"
     out["README.md"] = (f"# {pipeline.plan['root']}\n\n{status}\n\nManuscript: exposition.md ({label})\n\n"

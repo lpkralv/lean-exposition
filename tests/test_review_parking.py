@@ -24,7 +24,7 @@ def test_stop_predicate(categories, expected, monkeypatch):
 
 
 def test_park_retry_and_release(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, workflow=("evidence-retry", "review-history"))
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, workflow=("evidence-retry", "review-history"))
     cli("run", run.name)
     monkeypatch.setenv("NO_FINDINGS", "1")
     for program in (tmp_path / "bin").iterdir():
@@ -90,7 +90,7 @@ def test_missing_coverage_parks_automatic_revise_only_with_bound_source(tmp_path
     import subprocess
     from test_portable_cli import TOOL
 
-    cli, run = plan_review_run(tmp_path, monkeypatch, codex_literature=True, workflow="evidence-retry")
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, codex_literature=True, workflow="evidence-retry")
     # A tracked test PDF, exactly as required by --source-pdf.
     checkout = tmp_path / "source"
     checkout.mkdir()
@@ -150,7 +150,7 @@ reply(result)
     assert coverage_bindings(v1, state, rulings, set(bindings), ledger) == {}
     key = original["obligations"][0]["id"]
     waiver = tmp_path / "waive.json"
-    cli("owner-ruling-form", run.name, "--form", waiver, "--owner", "Editor", "--id", key, "--decision", "accept", "--reason", "Owner accepts")
+    cli("owner-ruling-form", run.name, "--form", waiver, "--owner", "Editor", "--id", key, "--decision", "reject", "--reason", "Owner disputes the finding")
     assert "requires an independent retry" in cli("review", run.name, "--owner-ruling", waiver, check=False).stderr
     row = dict(line=1, passage="Theorem 2 of [L]", result="Theorem 2", url=url, checked="Claim verified",
                status="VERIFIED", quote="Theorem 2. Every sum is finite.")

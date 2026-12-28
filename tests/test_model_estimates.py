@@ -76,7 +76,7 @@ def session(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     trace = tmp_path / "calls"
     def cli(*args, **kwargs):
-        return invoke(TOOL / "bin/lean-exposition", project, tmp_path / "state", *args,
+        return invoke(TOOL / "scripts/lean-exposition", project, tmp_path / "state", *args,
                       LEAN_EXPOSITION_BACKEND="claude", PATH=f"{programs}:/usr/bin:/bin", CLI_TRACE=str(trace), **kwargs)
     return cli, trace, programs
 
@@ -88,7 +88,12 @@ def select(run, steps):
     for step, name in (("revise", "assembled-v13.md"), ("audit2", "report.md"), ("citecheck", "citation-check.md")):
         folder = jobs / ("Example.tri_twice-" + step)
         folder.mkdir(exist_ok=True)
-        (folder / name).write_text("Sample proof.\n")
+        text = "Sample proof.\n"
+        if step == "revise":
+            text += ("\n## Worked example\n\nFor the input $n=3$, the sum of the first three positive integers "
+                     "is $1+2+3=6$. Doubling gives $2\u00d76=12$, which agrees with the product "
+                     "$3\u00d74=12$ in the theorem.\n")
+        (folder / name).write_text(text)
 
 
 def report(run):
@@ -101,6 +106,16 @@ def test_mixed_batch_cap_login_failure_and_partial_resume(session):
                       "--max-fix-rounds", "0", "--calibrate"))
     assert not trace.exists()
     select(run, ["gate", "gatefix"])
+    for step, evidence in {
+        "strategy": {"hardest_steps": [{"step": "Double the sum", "why_hard": "The increment must match",
+                                       "model_calculation": "2(1+2)=6", "survives": "The increment",
+                                       "unexplained": "none"}]},
+        "scope": {},
+        "supply": {},
+    }.items():
+        folder = run / "jobs" / f"Example.tri_twice-{step}"
+        folder.mkdir()
+        (folder / f"{step}.json").write_text(json.dumps(evidence))
     denied = cli("run", run.name, check=False)
     assert "2 pending exceeds call cap 1" in denied.stderr and not trace.exists()
     assert report(run)["calls"] == [2, 2]
@@ -161,6 +176,9 @@ def test_full_gate_bound(session):
     cli, trace, _ = session
     run = planned(cli("plan", "--root", "tri_twice", "--max-fix-rounds", "2"))
     select(run, ["citecheck", "audit2", "gate", "gatefix"])
+    target = run / "target.toml"
+    # Exercise the finite estimate saved before late claim checks were enabled.
+    target.write_text(target.read_text().replace("hardest_step_checks = true\n", ""))
     cli("estimate", run.name)
     assert report(run)["calls"] == [4, 15]  # prep stages, six readers, two fixes with up to two extra calls each
     pause = cli("run", run.name, "--call-cap", "5", EXHAUST_FIXES="1", check=False)

@@ -59,6 +59,11 @@ def expose(target: Target) -> Assembly | Paper:
     units, notes, route = understanding(target)
     draft, notes = drafting_and_assembly(target, units, notes, route)
     draft = audit_review_revise(target, draft, units, notes, route)
+    if target.uses_strategy_writing:
+        revised = draft
+        draft, _ = rewrite(draft, units, notes, route, review_reports(target))
+        if target.checks_new_claims:
+            draft, _ = claimcheck(revised, draft, units, notes)
     citations, fresh_audit = citation_checks(target, draft, units)
     draft, verdict = gate_loop(target, draft, units, route, citations, fresh_audit)
     draft, ledger = final_citations(target, draft, verdict, units)
@@ -312,6 +317,8 @@ intelligent def strategy(units: Units, reasons: ProofReasons, context: Literatur
 
 The reason for choosing a construction may appear several lemmas later, where an estimate or cancellation finally uses it. This pass follows those dependencies across the proof. It asks for the calculation that decides whether a plausible alternative would work, so the exposition can explain the choice.
 
+With `hardest_step_checks`, strategy ranks one to three steps by what an expert would doubt and records them in `hardest_steps`. Each calculation works the step under simpler assumptions and explains the identity or bound, its constant or budget, the weaker result of a cruder argument, and what transfers. A null calculation records the remaining gap. The runner validates the entries and retries an invalid strategy output once. The rewrite works the supported calculations in the outline and locates them or their gaps in `rewrite-log.md`. The original `model_calculation` still explains how the pieces yield the theorem.
+
 ### Writer
 
 ```text
@@ -323,7 +330,7 @@ intelligent def writer(units: Units, notes: Notes, route: Route, archive: Archiv
     writes: assembled.md|drafts/assembled.md, drafts/00-overview.md, drafts/50-routine-facts.md, drafts/60-glossary.md, drafts/99-notes.md, drafts/concordance.md, trace.json|drafts/trace.json, reads.log
     requires: archive passes the blind path check
     ensures: common; trace.json parses and draft references resolve under drafts/; warn about unmatched reasons or missing trace details
-    aims: state the theorem and pivotal results exactly; give a complete proof in mathematical prose with a one-page numbered Overview after the statement, one small Worked example, glossary, verified route and strategy chain; place Lean names and locations in the concordance appendix and mark additions with †; include and script-check every required reason and recheck the assembled trace
+    aims: state the theorem and pivotal results exactly; give a complete proof in mathematical prose with a short introduction and an outline keyed to its results, a worked example, shared notation, and verified route and strategy connections; place Lean names and locations in the separate concordance.md file and {{#uncited_only_daggers}}follow the writing brief’s citation and dagger convention{{else}}mark additions with †{{/uncited_only_daggers}}; include and script-check every required reason and recheck the assembled trace
     judged_by: runner (trace references), audit, review, gate, grade
     on_fail: stop on unparseable JSON or invalid draft references; warn on unmatched reasons and incomplete trace records
     body: tasks/writer.md
@@ -381,10 +388,10 @@ intelligent def v7(draft: Assembly, ideas: IdeaDigest, precedents: PrecedentFind
     level: intensive
     tools: read, write
     reads: digest/digest.json, digest/digest.md, lit/lit.json, lit/lit.md, strategy/strategy.json, why/why5-a.json, related/related-work.md + D
-    writes: digest-v7.md, digest-v7.json + V
+    writes: digest-v7.md, digest-v7.json + assembly-edits.json, V (runner)
     requires: common
     ensures: common; report files parse and are nonblank; warn about missing or unknown Lean names and apparent unexpected line loss
-    aims: explain the central construction and its alternatives; update literature claims and remove unsupported status claims; preserve other lines by script check; rewrite a self-contained digest
+    aims: explain the central construction and its alternatives; update literature claims and remove unsupported status claims; return anchored changes for verified assembly; rewrite a self-contained digest
     judged_by: runner (output and preservation checks), audit, review, gate, citecheck, citefinal, grade
     on_fail: stop on unparseable or blank outputs; warn on advisory findings
     body: tasks/v7.md
@@ -401,10 +408,10 @@ intelligent def scope(draft: Assembly, route: Route, archive: Archive,
     level: deep
     tools: read, write
     reads: none + route.json, previous/D
-    writes: scope.md, scope.json, scope-levels.json + V
+    writes: scope.md, scope.json, scope-levels.json + assembly-edits.json, V (runner)
     requires: positive configured depth and archive passes the blind path check
     ensures: common; reports parse and are nonblank; warn about incomplete trace data, unknown Lean names and line loss outside the prior role paragraph
-    aims: trace downstream uses of each condition and quantity; record variants, open obligations, and stopping decisions; verify the route and insert the scope and role paragraphs
+    aims: trace downstream uses of each condition and quantity; record variants, open obligations, and stopping decisions; include verified route contributions in the scope paragraph
     judged_by: runner (output and preservation checks), review, revise, gate, grade-keys
     on_fail: stop on unparseable or blank outputs; warn on advisory findings
     body: tasks/scope.md
@@ -421,10 +428,10 @@ intelligent def supply(draft: Assembly, consumers: ConsumerTrace, archive: Archi
     level: deep
     tools: read, write
     reads: scope/scope.md, scope/scope.json, scope/scope-levels.json + previous/D
-    writes: supply.md, supply.json, levels.json + V
+    writes: supply.md, supply.json, levels.json + assembly-edits.json, V (runner)
     requires: positive configured depth and archive passes the blind path check
     ensures: common; reports parse and are nonblank; warn about incomplete trace data, unknown Lean names and line loss
-    aims: trace suppliers for the actual instances used; check quantifiers, inputs and what remains untraced; record budget decisions; insert only the supply paragraph and check line preservation
+    aims: trace suppliers for the actual instances used; check quantifiers, inputs and what remains untraced; record budget decisions; return the supply paragraph and its insertion anchor
     judged_by: runner (output and preservation checks), review, revise, gate, grade-keys
     on_fail: stop on unparseable or blank outputs; warn on advisory findings
     body: tasks/supply.md
@@ -441,10 +448,10 @@ intelligent def skeleton(draft: Assembly, precedents: PrecedentFindings,
     level: deep
     tools: read, write, web
     reads: lit/lit.md, v7/digest-v7.md, v7/digest-v7.json + previous/D
-    writes: skeleton.md + V
+    writes: skeleton.md + assembly-edits.json, V (runner)
     requires: common
     ensures: common; Markdown report and assembly are nonblank; warn about a missing Units line, unknown Lean names and line loss
-    aims: identify the classical argument with the same global structure; fetch at least two references; add one or two sentences to the thesis and script-check preservation of the rest
+    aims: identify the classical argument with the same global structure; fetch at least two references; return one or two thesis sentences and their insertion anchor
     judged_by: runner (output and preservation checks), review, citecheck, gate, citefinal
     on_fail: stop on unparseable or blank outputs; warn on advisory findings
     body: tasks/skeleton.md
@@ -461,10 +468,10 @@ intelligent def chase(draft: Assembly, precedents: PrecedentFindings, ideas: Ide
     level: deep
     tools: read, write, web
     reads: lit/lit.md, lit/lit.json, v7/digest-v7.md, v7/digest-v7.json, strategy/strategy.json + previous/D
-    writes: chase.md, chase.json + V
+    writes: chase.md, chase.json + assembly-edits.json, V (runner)
     requires: common
     ensures: common; reports parse and are nonblank; warn about missing or unknown Lean names and apparent unexpected line loss
-    aims: follow each credited precedent one hop backward and search once forward; fetch cited evidence; update only affected literature lines and check the diff
+    aims: follow each credited precedent one hop backward and search once forward; fetch cited evidence; return anchored replacements for the affected literature lines
     judged_by: runner (output and preservation checks), review, citecheck, gate, citefinal
     on_fail: stop on unparseable or blank outputs; warn on advisory findings
     body: tasks/chase.md
@@ -519,23 +526,65 @@ intelligent def revise(draft: Assembly, units: Units, local: Report, reviews: tu
     """Return an evidence-checked revision and the disposition of each finding."""
     level: deep
     tools: read, write
-    reads: planner/units4.json, audit/report.md + route.json, review/<member>/r0.json (each member), previous/D
+    reads: planner/units4.json, audit/report.md + strategy.json, scope.json, supply.json, route.json, review/<member>/r0.json (each member), previous/D
     writes: revise-log.md + V
     requires: all configured review reports; archive passes the blind path check
-    ensures: checks line edits against the log in input order; warns about uncovered changes, route wording, and labelled optional material above 15%
-    aims: verify and dispose of every finding from Lean or computation; make supported edits only; preserve the Overview, Worked example, dagger convention, and concordance; verify the route; keep untouched lines verbatim and in order; log exact edits, evidence and counts
-    judged_by: audit2, citecheck, gate, grade
-    on_fail: warn (edit, route and optional-material lints), stop (job failure)
+    ensures: checks line edits against the log in input order; warns about uncovered changes and labelled optional material above 15%
+    aims: verify and dispose of every finding from Lean or computation; make supported edits only; preserve the proof outline, checked examples, and dagger convention and update the side concordance; verify the route; keep untouched lines verbatim and in order; log exact edits, evidence and counts
+    judged_by: rewrite, audit2, citecheck, gate, grade
+    on_fail: warn (edit and optional-material lints), stop (job failure)
     body: tasks/revise.md
 ```
 
 The reviser checks the evidence behind each finding before editing. Treating every report as an instruction risks replacing a correct claim with an unsupported one. The edit log records what changed and why, as well as the disposition of findings that led to no edit.
 
+### Whole-paper rewrite
+
+```text
+intelligent def rewrite(draft: Assembly, units: Units, notes: Notes, route: Route,
+                        reviews: tuple[Report, ...]) -> tuple[Assembly, Report]:
+    """Connect the revised proof into a paper organized around its mathematical ideas."""
+    level: intensive
+    tools: read, write
+    reads: strategy/strategy.json, scope/scope.json, supply/supply.json, why/why5-a.json, planner/units4.json, digest/digest.json, digest/digest.md, v7/digest-v7.json, v7/digest-v7.md, skeleton/skeleton.md, related/related-work.md, lit/lit.json, lit/lit.md, revise/revise-log.md + revised draft and concordance, review packets, route.json and facts.md
+    writes: rewrite-log.md, rewrite-loss-candidates.json + updated concordance and V
+    requires: the revised draft and its evidence packet
+    ensures: numbered statements and the main theorem stay fixed; definitions and displayed formulas remain; prose and inline differences are audit candidates
+    aims: follow the shared writing brief, connect proof stages, explain failed approaches and give the result's verified role; log locations of strategy decisions and important reasons
+    judged_by: citecheck, audit2 and gate
+    on_fail: restore up to three changed statements mechanically when that resolves every hard check; otherwise retry from the rejected draft once, then keep the revision with a warning
+    body: tasks/rewrite.md
+```
+
+On an accepted rewrite, the runner offers one targeted restore pass for possible losses in prose, table rows and inline math. Audit2 rules on the remaining candidates with their original text. Lost proof content becomes a gate repair. Plans saved before this step retain their original stages and prompts.
+
+### Claim checking
+
+```text
+intelligent def claimcheck(revised: Assembly, rewritten: Assembly, units: Units,
+                          notes: Notes) -> tuple[Assembly, Report]:
+    """Check sentences, tables and displays introduced by the rewrite."""
+    level: intensive
+    tools: read, compute
+    reads: strategy/strategy.json, scope/scope.json, supply/supply.json, why/why5-a.json, planner/units4.json, related/related-work.md, lit/lit.json, lit/lit.md + revised and rewritten drafts
+    writes: claimcheck.json + next assembly and unchanged source concordance
+    requires: the rewrite or its retained revision
+    ensures: every new item has a check packet with its draft lines and paragraph; replacements target adverse rulings
+    aims: recompute numeric claims, test small cases, verify mathematical and literature claims, and recheck repaired passages
+    judged_by: gate, citecheck, audit2
+    on_fail: pass outstanding or unchecked claims to the gate
+    body: tasks/claimcheck.md | tasks/claimcheck-repair.md
+```
+
+Citation checking, audit2 and the gate use the assembly produced by claim checking. Older plans without claim checking use the accepted rewrite or retained revision.
+
+With `hardest_step_checks`, the initial check includes all items in required passages and worked examples and recognizes dagger-terminated sentences. The checker compares hypotheses and quantifiers to the source, exercises any omitted hypothesis, and rules on each claim in a multi-claim item. Literature verdicts match individual details and the strength of the wording to lines in the staged notes. Unversioned saved plans use their original scope, splitter and prompts.
+
 ### Initial citation check
 
 ```text
 intelligent def citecheck(draft: Assembly, target: Target) -> CitationLedger:
-    """Return a report on citation occurrences in the revised draft."""
+    """Return a report on citation occurrences in the draft after rewriting."""
     level: deep
     tools: read, write, web
     reads: none + D
@@ -577,17 +626,17 @@ intelligent def gate(draft: Assembly, units: Units, route: Route, facts: RunFact
     """Return a release referee report or a recheck of required findings."""
     level: intensive
     tools: read
-    reads: planner/units4.json + route.json, facts.md, D, citation-check.md (if completed), previous-gate/<member>/report.md and gatefix-log.md (later rounds), previous-gatefix-removed-ideas.md (if present in later rounds), original-gate/<round>/<member>/report.md (carried findings as needed), gate-recheck.diff (recheck)
+    reads: planner/units4.json + strategy.json, scope.json, supply.json, route.json, facts.md, D, citation-check.md (if completed), previous-gate/<member>/report.md and gatefix-log.md (later rounds), previous-gatefix-removed-ideas.md (if present in later rounds), original-gate/<round>/<member>/report.md (carried findings as needed), gate-recheck.diff (recheck)
     writes: report.md
     requires: archive passes the blind path check; later-round reports and fix log available when staged
-    ensures: parses verdict and findings, adding FAIL and blocking findings for internal run-file citations or labelled optional material above 20%; reconciles recheck dispositions and warns about unlabelled MATH-ERROR mentions; no undeclared job-folder changes during the worker call
-    aims: check statement, proof, computations, first-use notation, sources, attribution of classical antecedents at the proof steps, the accuracy and placement of the Overview, the correctness of the Worked example, Context and optional budgets, hypothesis and conclusion explanations, route evidence and axiom status; on recheck, resolve each carried finding and examine edits and their consequences
+    ensures: parses verdict and findings, adding FAIL and blocking findings for formal language, unsupported route claims, internal run-file citations, or labelled optional material above 20%; reconciles recheck dispositions and warns about unlabelled MATH-ERROR mentions; no undeclared job-folder changes during the worker call
+    aims: check statement, proof, computations, first-use notation, sources, attribution of classical antecedents at the proof steps, whether the paper alone explains the proof and its connections, the correctness of worked examples, Context and optional budgets, hypothesis and conclusion explanations, route evidence and axiom status; on recheck, resolve each carried finding and examine edits and their consequences
     judged_by: gatefix, gate (later rounds)
     on_fail: stop (invalid report or MATH-ERROR), warn (unlabelled MATH-ERROR mention)
     body: tasks/gate.md | tasks/gate-recheck.md
 ```
 
-The gate asks whether the draft is ready to publish. Undefined notation, a wrong statement, and a missing argument can each stop a reader who tries to check the proof. On a recheck, referees verify the repairs and look for errors caused by the edits.
+The gate asks whether the draft is ready to publish. Undefined notation, a wrong statement, and a missing argument can each stop a reader who tries to check the proof. On a recheck, referees verify the repairs and look for errors caused by the edits. With `hardest_step_checks`, each gate reads `hardest_steps` and blocks on an outline that omits the worked mechanism or fails to name an unexplained gap.
 
 ### Release fix
 
@@ -598,17 +647,19 @@ intelligent def gatefix(draft: Assembly, units: Units, route: Route, facts: RunF
     """Return a release revision with logged dispositions."""
     level: deep
     tools: read, write
-    reads: planner/units4.json, citecheck/citation-check.md + route.json, facts.md, audit2-report.md, gate/<member>/report.md (each member), previous/D, previous-gatefix-removed-ideas.md (if present in later rounds), original-gate/<round>/<member>/report.md (carried findings as needed), gatefix-removed-sentences.diff (retry)
+    reads: planner/units4.json, citecheck/citation-check.md + strategy.json, scope.json, supply.json, route.json, facts.md, audit2-report.md, gate/<member>/report.md (each member), previous/D, previous-gatefix-removed-ideas.md (if present in later rounds), original-gate/<round>/<member>/report.md (carried findings as needed), gatefix-removed-sentences.diff (retry)
     writes: gatefix-log.md, gatefix-removed-ideas.md + V, gatefix-removed-sentences.diff (guard retry), gatefix-retry-removed-sentences.diff (second guard failure)
     requires: fresh gate reports for this draft and audit2 and citecheck for the original gate draft; archive and referenced lint paths pass the blind path check
-    ensures: word-loss cap and, from round 2, 15% sentence-change cap; provenance and route lints must pass; warns about unlogged edits, out-of-scope sentences, unexplained Lean identifiers, labelled optional share above 15%, and candidate removed ideas
-    aims: apply warranted fixes with MATH-FIX first; put root proof first and caller and supplier walkthroughs in Context; preserve supported motivations, attributions, and distinctions between what works and what fails; resolve notation and citation issues; preserve the Overview and Worked example; use the dagger convention and confine Lean names and locations to the concordance; from round 2 patch only cited sentences and necessary dependencies
+    ensures: word-loss cap and, from round 2, 15% sentence-change cap; the provenance lint must pass; warns about unlogged edits, out-of-scope sentences, unexplained Lean identifiers, labelled optional share above 15%, and candidate removed ideas
+    aims: apply warranted fixes with MATH-FIX first; write missing required exposition and preserve its position and extent; preserve supported motivations, attributions, and distinctions between what works and what fails; resolve notation and citation issues; preserve the proof outline and checked examples; use the dagger convention and confine Lean names and locations to concordance.md; from round 2 patch only cited sentences and necessary dependencies
     judged_by: gate (next review), citefinal (external citations), grade
     on_fail: retry(1, with guard diff) for excessive shrink or sentence changes; keep the validated fix if loss repair fails; warn for advisory findings; stop on other failures or failed retry
     body: tasks/gatefix.md
 ```
 
-The fix resolves supported objections and puts the root proof before the surrounding context. Cutting context can also delete the sole explanation of a motivation or failed shortcut. The fixer keeps those explanations beside the steps they justify and gives referees an account of the changes. The runner compares the draft before and after each fix and writes repair, advisory and filtered items with their reasons to the optional `gatefix-unrequested-losses.md` report. It filters moves, equivalent wording and explicit finding targets. Broad cut overlaps and sentences without a mathematical link go to the advisory list. The runner attempts one validated repair for up to 12 items ranked by substantive token loss. Any exception to restoration needs a finding quotation and an item-specific reason.
+The fix resolves supported objections and leaves the required exposition in place. The writing brief protects marked passages from the Context, optional and paragraph budgets. Cutting context can also delete the sole explanation of a motivation or failed shortcut. The fixer keeps those explanations beside the steps they justify and gives referees an account of the changes. The runner compares the draft before and after each fix and writes repair, advisory and filtered items with their reasons to the optional `gatefix-unrequested-losses.md` report. It filters moves, equivalent wording and explicit finding targets. Broad cut overlaps and sentences without a mathematical link go to the advisory list. The runner attempts one validated repair for up to 12 items ranked by substantive token loss. Any exception to restoration needs a finding quotation and an item-specific reason.
+
+With `hardest_step_checks`, each completed fix runs a delta claim check. Unresolved results are staged as blocking findings for the next gate round. Successful prior rulings on unchanged text are reused. These checks run inside the existing schedule and convergence stop.
 
 ### Final citation check
 
@@ -620,14 +671,14 @@ intelligent def citefinal(draft: Assembly, target: Target) -> tuple[Assembly, Ci
     reads: none + previous/D
     writes: citations-final.md + V, residue-cleanup.md, before-cleanup-V (when cleanup changes the draft)
     requires: release gate permits downstream work
-    ensures: table header, row status and location, counts, required fetched URLs and allowed hosts, retained URL coverage and allowed hosts; warns on missing host corroboration, pinpoint label, bibliography fields or remaining unconfirmed citations; moves remaining prose Lean line markers to the concordance and replaces parenthetical formalization tags with † outside math and citations; logs the edits and warns about residue and missing headings
+    ensures: table header, row status and location, counts, required fetched URLs and allowed hosts, retained URL coverage and allowed hosts; warns on missing host corroboration, pinpoint label, bibliography fields or remaining unconfirmed citations; moves remaining prose Lean line markers to concordance.md and {{#uncited_only_daggers}}removes parenthetical formalization tags outside math and citations{{else}}replaces parenthetical formalization tags with † outside math and citations{{/uncited_only_daggers}}; logs the edits and warns about residue and missing headings
     aims: fetch every external citation including release additions; check bibliographic details, support and pinpoints; replace, narrow or remove unsupported material; trim the bibliography; record outcomes by paper section
     judged_by: citefinal-recheck (mathematics affected by edits), grade (literature claims), papercheck (ledger locations and disclosure)
     on_fail: retry(1, with the error) for missing outputs or citation validation errors; warn on advisory findings; stop on other failures or failed retry
     body: tasks/citefinal.md
 ```
 
-Release edits can add citations or change what an old citation is meant to support. The final pass fetches sources for the resulting claims and narrows or removes claims the sources cannot support. The ledger distinguishes an unverified pinpoint from an unconfirmed citation.
+Release edits can add citations or change what an old citation is meant to support. The final pass fetches sources for the resulting claims and narrows or removes claims the sources cannot support. The ledger distinguishes an unverified pinpoint from an unconfirmed citation. With `hardest_step_checks`, a delta check also reads the completed ledger, attempts one batch repair pass for adverse claims, rechecks affected items, and records remaining findings in `ISSUES.md`. Saved replies let an interrupted check resume after its producer and previously completed calls.
 
 ### Final citation mathematical recheck
 
@@ -657,7 +708,7 @@ def credits(target: Target, draft: Assembly) -> Assembly:
     writes: assembled.md + step-manifest.json
     requires: final citation recheck has produced a checked assembly
     ensures: release assembly contains the original draft verbatim after the introductory notice; no model call; grading uses the checked assembly without the notice
-    aims: disclose the automated process, models configured for the run, and available credits; warn about remaining prose residue and missing Overview or Worked example headings
+    aims: disclose the automated process, models configured for the run, and available credits; reject formal language in the exposition and warn about prose residue or a shortfall in configured worked examples
     judged_by: papercheck
     on_fail: warn and use the minimal notice when provenance is absent; warn and omit references to human accounts when method_example is true and no accounts are listed; stop on invalid configuration or I/O failure
     body: tasks/credits.md
@@ -797,8 +848,8 @@ Here a function call runs an agent with explicit tool permissions and staged fil
 
 - `Pipeline.inline_inputs` builds the literature excerpt by matching lines of the writer's assembly and preserving their line numbers. The literature worker uses these to locate the existing claims.
 - `Config.__init__` sets separate scope and supply depth limits, each five by default. The prompts ask the worker to stop when there is no unopened proof needed to explain the mechanism, when the next level would add more than ten times the Lean lines already read, or at the depth limit. The worker records its decision at each level.
-- `check_writer_trace` parses the writer's JSON, resolves each referenced file under `drafts/`, and looks up reasons by slice and either zero-based or one-based position. Strategy positions are one-based. Unmatched reasons are warnings. The writer still checks trace coverage, quoted text and line numbers.
-- `Pipeline.preservation_warnings` requires parseable, nonblank reports and a nonblank assembly. It warns about incomplete report data and checks any declaration references against Lean source names. It also warns about nonblank lines that disappear or move, accounting for the scope role paragraph and the literature exceptions in v7 and chase. The runner records these warnings in the step manifest and pipeline log. Placement and the meaning of added or edited text remain worker checks.
+- `check_writer_trace` parses the writer's JSON, resolves each referenced file under `drafts/`, and looks up reasons by slice and either zero-based or one-based position. Strategy positions are one-based. Unmatched reasons are warnings. The brief asks the writer to give exact text and locations for every required reason.
+- `Pipeline.preservation_warnings` requires parseable, nonblank reports and a nonblank assembly. It warns about incomplete report data and checks any declaration references against Lean source names. For v7, scope, supply, skeleton and chase, the runner applies the exact anchors in assembly-edits.json and preserves every line outside explicit replacements. The advisory comparison also checks older assemblies. The runner records these warnings in the step manifest and pipeline log. Placement and the meaning of added or edited text remain worker checks.
 
 ### Audit, review, revision, and checks before the gate
 

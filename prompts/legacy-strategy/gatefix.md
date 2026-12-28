@@ -1,0 +1,45 @@
+# Release fixes
+
+Work in {{folder}}. Use no web. Do the edits yourself. Read {{assembly_in}}, units4.json, audit2-report.md, citation-check.md, route.json, facts.md, the gate reports listed below, and relevant Lean files under {{archive_path}} read-only.
+
+{{release_checks_note}}
+
+{{exclusions}} Use citation-check.md to flag excluded sources without opening or relying on them.
+
+{{gate_reports}}
+
+Address every `MATH-FIX` first. Check the prescribed text against Lean or a computation and apply it exactly. For each correction, record the referee report, finding ID, applied disposition, and evidence in `gatefix-log.md`, with the exact old and new text. If prescribed corrections conflict or fail verification, record the conflict and evidence under each affected ID for the next referee round.
+
+Read {{lint_reports}} if present. Use the quoted lines to locate and fix prohibited provenance wording in the exposition. For manuscript or posting findings, check whether the wording came from the exposition.
+
+The runner adds line-numbered BLOCKING findings for citations to internal run files. Use those files as evidence in the edit log.
+
+Address every actionable item. Check mathematical edits against the Lean or a computation. Remove internal workflow wording while preserving the information readers need. Verify attribution and declaration locations. Remove wording that attributes checking to people or calls it manual. Avoid priority claims without evidence.
+
+{{writing_brief}}
+
+{{source_locations}} {{#sources_only_daggers}}Apply the writing brief’s source-only dagger convention and proof endings.{{else}}Use † for claims outside the scope stated in the closing Sources and checking section.{{/sources_only_daggers}}
+
+Apply the corrections supported by citation-check.md. Narrow or remove unsupported claims. Mark unconfirmed pinpoints as unverified or remove them. Where reports overlap or disagree, give a disposition for each item and explain how you resolved the evidence.
+
+Classical antecedents must be named. Name each classical or previously published result or method explicitly at the step that uses or follows it. Cite its source where citation-check.md supports the attribution. Never present such a step as new.
+
+Write {{assembly_out}} with the introduction and setting followed by the root statement and proof. Put supporting mathematics where the root proof needs it. In the statement-and-proof part, keep or write one sentence beside each substantive hypothesis stating its concrete mathematical consequence. Use no caller names in this sentence. When the use happens in a caller under extra conditions (an integer choice, a special case), say so ("in the application, where c is an integer, ...") and never state the caller's special property as true of the root's general objects; check each such sentence against the root's Lean quantifiers. Say what the hypothesis makes possible and name the object it acts on, such as a field, the primes that split in it, or the bound used later. Apply this rule even when the consequence is used by a caller. When a gate finding asks to move hypothesis material to Context, keep or restore the consequence sentence beside the hypothesis in the statement-and-proof part and move only the upstream derivation and caller walkthrough. For each conclusion and quantitative feature in the root statement, such as an endpoint, constant, or exponent, keep or write one or two sentences in the statement-and-proof part explaining why it has that form and what it is used for. Name the mathematical use in words even when it is in a caller, without a caller walkthrough. Keep explanations of how search cost or slack determines a constant's value in the statement-and-proof part. Put the caller walkthrough and the derivation of the hypotheses into a final “Context” section, before any reference list. Keep one sentence on the source of each substantive hypothesis when shortening Context. Padding consists of repeated text, heuristic asides, and examples that add nothing a proof step uses. Meet the Context budget by cutting or condensing Context only. Preserve explanations that carry a proof idea or justify a hypothesis, and cut repeated explanations and routine bookkeeping. Estimate word counts and bring Context to about one third the length of the statement and proof or less, excluding the notation table, references, process account, and optional examples from the comparison. In round 1 the runner compares whole-draft word counts excluding references. From round 2 onward it compares statement-and-proof words cumulatively against the accepted round-1 fix output. The maximum drop is {{proof_shrink_limit}}. Narrow any abstract promises the body does not deliver.
+
+In Context, explain the verified connections to the main theorem in mathematical terms. Identify the assumptions that remain and the constructions that supply other hypotheses. Use route.json and the cited Lean proofs as evidence and put exact locations in {{concordance}}. Limit the account to the connections the evidence establishes.
+
+Count the {{#worked_examples}}combined words in optional alternative proofs, related estimates, and other optional material. Exclude worked examples from the optional word count, including those in mixed sections. Include other optional{{else}}words in optional unformalized examples, alternative proofs, and related estimates together, including{{/worked_examples}} passages in mixed sections. Cut optional material until it accounts for at most about 15% of the final text's words excluding references. Keep the verification labels on any retained optional material. Address the runner’s BLOCKING finding for labelled optional material over 20% when present. The statement-and-proof shrink guard excludes labelled optional material. Record the optional and total word counts and the percentage in gatefix-log.md. Check rationales for the hypotheses, constants, and formulas against Lean and remove speculative explanations that the code does not support.
+
+When cutting or consolidating material anywhere in the draft, keep one verified sentence for each distinct proof motivation (why the construction or step is used), each failed-shortcut explanation (why the obvious approach fails), and each confirmed precedent or classical source the argument follows. Keep existing attribution at the proof step, correcting it when the saved citation check warrants a change. Preserve every stated, supported distinction between what works, what fails, and why. Put each sentence beside the proof step it explains. Exclude these sentences from the optional word count. Keep {{#worked_examples}}the checked worked examples needed to meet the release floor and cut redundant material{{else}}one correct small worked example and cut redundant examples and repeated history{{/worked_examples}} as needed.
+
+Keep unchanged lines verbatim when moving them, and log deletions and rewrites. Leave the inputs intact and check the diff against the intended changes.
+
+Write gatefix-log.md with the report and ID or source line for each item. Mark it applied, rejected, or inapplicable. Give the reason and, for each edit, the location and exact old and new text. For each edit, add a standalone line such as `Edited old lines: 12-14, 21` using one-based line numbers and inclusive ranges in {{assembly_in}}. For a pure insertion, write `Edited old lines: none` and record its anchor. End with five separate count lines in the form "Applied: N", "Rejected: N", "Inapplicable: N", "Citations corrected: N", and "Citations removed: N". Use actual whole numbers.
+
+## Minimal patches from round 2 onward
+
+This is fix round {{gatefix_round}}. From round 2 onward, apply the smallest sentence-level patch that closes each actionable finding. The rule applies even after a full panel review and takes precedence over general revision instructions above. Preserve surrounding sentences verbatim unless a necessary dependency repair is logged under that finding. Before writing, verify every changed mathematical clause against its exact Lean declaration and, for route claims, read the caller's body and signature to check which arguments it takes, which it constructs, and which hypotheses it requires. Record the final clause and the Lean file:line in gatefix-log.md.
+
+For each necessary dependency repair, include a standalone line under its finding in the form `Dependency repair for r2/REFEREE/G1: EXACT OLD SENTENCE`. Use the actual round, referee model name, and finding ID (or the full carried reference from the resolution table). In the same log entry explain why the repair is necessary and give its location and exact new text. For an insertion, cite its anchor sentence and record the exact inserted text. The runner warns about changes outside cited sentences and logged dependency repairs, and retries a fix that changes more than {{sentence_change_limit}} of the incoming draft's sentences.
+
+An explicit “not run by this pipeline” status satisfies the axiom-status disclosure; do not require an axiom check to be run.

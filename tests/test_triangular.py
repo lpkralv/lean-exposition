@@ -134,5 +134,3 @@ def test_source_cycle_does_not_pull_proof_into_compiled_cone(tmp_path, monkeypat
     graph = build_graph(tmp_path, {}, ["root"])
     assert graph["cone"] == {"root", "premise"}
     assert graph["folded_cycles"]["explicit"] == [("outside", "root")]
-
-

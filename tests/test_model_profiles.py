@@ -32,7 +32,7 @@ def test_plan_roles(tmp_path, profile, author, checker):
     flags = [] if profile == "session" else ["--profile", profile]
     if profile == "mixed":
         flags += ["--backend", author, f"--{checker}-model", "reader", f"--{checker}-effort", "high"]
-    result = invoke(TOOL / "bin/lean-exposition", FIXTURE, tmp_path / "state", "plan",
+    result = invoke(TOOL / "scripts/lean-exposition", FIXTURE, tmp_path / "state", "plan",
                     "--root", "tri_twice", *flags, "--effort", "low",
                     LEAN_EXPOSITION_BACKEND=author, LEAN_EXPOSITION_EFFORT="high",
                     LEAN_EXPOSITION_MODEL="caller")
@@ -140,7 +140,7 @@ def test_backend_config_is_frozen_and_flags_win(tmp_path, monkeypatch):
     (tmp_path / "claude/settings.json").write_text('{"model":"local-author","effortLevel":"low"}')
     config = tmp_path / "codex/config.toml"
     config.write_text('model = "local-reader"\nmodel_reasoning_effort = "low"\n')
-    directory = planned(invoke(TOOL / "bin/lean-exposition", FIXTURE, tmp_path / "state",
+    directory = planned(invoke(TOOL / "scripts/lean-exposition", FIXTURE, tmp_path / "state",
                                "plan", "--root", "tri_twice", "--profile", "mixed", "--codex-effort", "high"))
     config.write_text('model = "changed"')
     _, pipeline = load_run(directory)

@@ -16,41 +16,58 @@ from pipeline import extract_graph
 
 def run_project(project, libraries, root, output, source_root=Path("."),
                 build_root=Path(".lake/build/lib/lean"), cache=None):
+    return extract_project(project, [(library, source_root) for library in libraries], [root],
+                           output, build_root, cache)
+
+
+def extract_project(project, library_sources, roots, output, build_root, cache=None):
     project = project.resolve()
-    source_root = (project / source_root).resolve()
+    library_sources = [(library, (project / source).resolve())
+                       for library, source in library_sources]
+    source_roots = sorted({source for _, source in library_sources})
     build_root = (project / build_root).resolve()
     cache = (cache or cache_directory()).resolve()
     output = output.resolve()
     for dest in (output, cache):
-        for tree in (project, source_root, build_root, ROOT):
+        for tree in (project, *source_roots, build_root, ROOT):
             if dest.is_relative_to(tree):
                 raise ValueError(f"Choose output and cache directories outside {tree}: {dest}")
     modules = {}
     hint = (f"Run 'lake build' in a work copy using {project / 'lean-toolchain'} "
             f"and point --build-root at its compiled library directory.")
-    if not source_root.is_dir():
-        raise ValueError(f"Missing source directory {source_root}. Check --source-root.")
-    for library in libraries:
+    for library, source_root in library_sources:
+        if not source_root.is_dir():
+            raise ValueError(f"Missing source directory {source_root}. Check --source-root.")
         if any(not part or "/" in part for part in library.split(".")):
             raise ValueError(f"Expected a dotted Lean module name for --library: {library!r}")
         try:
-            modules.update(discover_modules(source_root, build_root, library))
+            discovered = discover_modules(source_root, build_root, library)
         except ValueError as exc:
             raise ValueError(f"{exc}. {hint}") from exc
+        for name, module in discovered.items():
+            prior = modules.get(name)
+            if not prior or module.source:
+                if prior and prior.source and module.source != prior.source:
+                    raise ValueError(f"Multiple source files for {name}: {prior.source} and {module.source}")
+                modules[name] = module
+    missing = []
     for module in modules.values():
         if module.olean is None:
             expected = build_root.joinpath(*module.name.split(".")).with_suffix(".olean")
-            raise ValueError(f"Missing {expected} for {module.name}. {hint}")
-        if not module.ilean.is_file():
-            raise ValueError(f"Missing {module.ilean} for {module.name}. {hint}")
+            missing.append(f"Missing {expected} for {module.name}.")
+        elif not module.ilean.is_file():
+            missing.append(f"Missing {module.ilean} for {module.name}.")
+    if missing:
+        raise ValueError("\n".join([*missing, hint]))
     executable = cached_extractor(project, cache)
     try:
-        return extract_graph(project, dict(sorted(modules.items())), [root], executable, output, root)
+        return extract_graph(project, dict(sorted(modules.items())), roots, executable, output,
+                             roots[0] if roots else "Project inventory")
     except subprocess.CalledProcessError as exc:
         raise ValueError(f"Extractor could not read the compiled modules in {build_root}. "
                          f"{hint}") from exc
     except ValueError as exc:
-        raise ValueError(f"{exc}. Check --root and --library. Searched {source_root} "
+        raise ValueError(f"{exc}. Check --root and --library. Searched {', '.join(map(str, source_roots))} "
                          f"and {build_root}. {hint}") from exc
 
 

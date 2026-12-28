@@ -45,14 +45,15 @@ lean-exposition plan --project . --root Example.tri_twice --backend "$backend"
 
 Read which providers receive the staged proof material and how many calls the
 plan quotes through the credited draft. Literature stages can search the web.
-The plan quotes release review separately. Choose a total cap for drafting,
-including retries.
+The plan quotes release review separately. Use `estimate RUN_ID` to see the
+full forecast including layout. A total call cap, including retries, is optional and
+has no default.
 
-> I approve up to [your cap] calls for the draft. Ask me the owner questions
-> before you start drafting.
+> Go ahead with the draft. Ask me the owner questions before you start
+> drafting.
 
-**From a terminal.** Refresh the estimate and set `draft_cap` to the number
-you approve. Pass it to `run` in step 5.
+**From a terminal.** Refresh the estimate. To limit calls, add
+`--call-cap N` to `run` in step 5.
 
 ```sh
 lean-exposition estimate "$run_id"
@@ -68,8 +69,7 @@ what wording the agent can use and where. Read its summary and confirm it.
 > review and revision. Omit specific credits.
 
 The agent saves your answers in a private form and makes a new plan that
-records them. Check the new run ID and estimate. If the quote changes, decide
-whether your cap still covers the work.
+records them. Check the new run ID and estimate before going ahead.
 
 **From a terminal.** Set `owner` to your name. These commands record the answers
 above. Read the new plan's quote and set `run_id` to the new ID.
@@ -89,7 +89,7 @@ lean-exposition plan --project . --root Example.tri_twice --backend "$backend" \
 
 ## 5. Read the draft
 
-> Run the plan with my approved cap. Show me the draft, the Lean facts and the
+> Run the plan. Show me the draft, the Lean facts and the
 > citation ledger.
 
 Open the credited `assembled.md` at the path the agent gives you. Read the
@@ -100,11 +100,11 @@ Decide whether the draft is ready for release review.
 **Live result placeholder.** Replace `[draft call count]` with the count
 measured on the live run.
 
-**From a terminal.** Run the new plan with your approved drafting cap. The
+**From a terminal.** Run the new plan. The
 command prints the draft path, its SHA-256, and the evidence paths.
 
 ```sh
-lean-exposition run "$run_id" --call-cap "$draft_cap"
+lean-exposition run "$run_id"
 ```
 
 ## 6. Run the review and answer findings
@@ -112,8 +112,8 @@ lean-exposition run "$run_id" --call-cap "$draft_cap"
 > Review this Lean exposition for release. Show me any findings that need my
 > decision.
 
-The `review` skill asks for a total call cap. Say how many calls you approve,
-including those already spent on the draft. The review freezes a version of
+The `review` skill sets a total call cap only if you give one; a cap includes
+the calls already spent on the draft. The review freezes a version of
 the manuscript and checks it.
 Read the review summary and look at the ID and quoted passage for each
 finding referred to you. Choose a permitted ruling and give a reason.
@@ -122,18 +122,21 @@ finding referred to you. Choose a permitted ruling and give a reason.
 
 Confirm the agent's summary of your ruling. After it applies the ruling, read the
 new disposition. Continue with the same run ID while there is work you approve.
-If review reaches the version limit while held, read the blockers and stop.
-Move to release approval when status says `ready for owner`.
+If review stops converging, or reaches a version limit the plan set, while
+held, read the blockers and decide what to do.
+Review checks and compiles the layout before status says `ready for owner`.
+Use that status to move to release approval.
 
 **Live result placeholder.** Replace `[review call count]` with the count
 measured on the live run and record `[final disposition]`.
 
-**From a terminal.** Set `review_cap` to the approved total. Read `SUMMARY.md`
-and `NOTES.md` in the run directory for the disposition and outstanding work.
+**From a terminal.** Read `SUMMARY.md` and `NOTES.md` in the run
+directory for the disposition and outstanding work. To limit calls, add
+`--call-cap N` to `review`.
 
 ```sh
 lean-exposition status "$run_id"
-lean-exposition review "$run_id" --call-cap "$review_cap"
+lean-exposition review "$run_id"
 lean-exposition status "$run_id"
 ```
 
@@ -145,7 +148,7 @@ If the review refers a finding to you and you require a fix, set `finding` and
 ruling="$work_dir/ruling.json"
 lean-exposition owner-ruling-form "$run_id" --form "$ruling" --owner "$owner" \
   --id "$finding" --decision require-fix --reason "$reason"
-lean-exposition review "$run_id" --owner-ruling "$ruling" --call-cap "$review_cap"
+lean-exposition review "$run_id" --owner-ruling "$ruling"
 ```
 
 ## 7. Approve the release in a terminal

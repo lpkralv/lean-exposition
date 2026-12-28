@@ -46,7 +46,10 @@ def add_commands(commands):
     ruling.add_argument("run_id", help="held run ID")
     for flag in ("owner", "id", "reason"):
         ruling.add_argument("--" + flag, required=True)
-    ruling.add_argument("--decision", required=True, choices=("accept-as-qualification", "reject", "require-fix", "accept"))
+    ruling.add_argument("--decision", required=True, choices=("accept-as-qualification", "reject", "require-fix"))
+    ruling.add_argument("--candidate", type=Path, help="policy-7 candidate manuscript")
+    ruling.add_argument("--line", type=int, help="candidate line carrying this claim")
+    ruling.add_argument("--supersedes", help="previous signed form SHA-256 for the same ID")
     ruling.add_argument("--quote")
     ruling.add_argument("--form", required=True, type=Path, help="new JSON file")
 
@@ -118,7 +121,18 @@ def execute(args, state, load_run):
         with pipeline.run_lock():
             root = evidence_root(run / "release-review", plan)
             current = checked_disposition(root)
-            binding = ruling_binding(root, current, [row])
+            if getattr(args, "candidate", None):
+                from review_candidate import candidate_binding, prepare_entry
+                if not current:
+                    raise PipelineError("Candidate ruling requires a completed parent")
+                parent = root / f"v{current['version']}"
+                candidate = args.candidate.read_bytes()
+                prepare_entry(parent, current, candidate, row, args.line, args.supersedes)
+                binding = candidate_binding(parent, candidate)
+            else:
+                if getattr(args, "line", None) is not None or getattr(args, "supersedes", None):
+                    raise PipelineError("--line and --supersedes require --candidate")
+                binding = ruling_binding(root, current, [row])
             publish(path.parent, path, encoded(dict(owner=args.owner, binding=binding, entries=[row])), immutable=True)
         print(path)
         return

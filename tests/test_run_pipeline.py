@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from algorithm_cards import parse_cards
 import lean_route
+from portable_build import PortablePipeline
 import run_pipeline as pipeline
 
 
@@ -71,7 +72,7 @@ class PipelineTest(unittest.TestCase):
             "answer_key_dir": "keys", "grade_keys": ["2", "A"],
             "models_file": str(Path(__file__).resolve().parent / "fixtures/codex-routing.toml"),
             "notice_text": "This example was prepared using {{model_families}}. {{lean_build_check}}",
-            "steps": list(pipeline.ORDER),
+            "steps": [step for step in pipeline.ORDER if step not in {"rewrite", "claimcheck"}],
             "exclusions": {"sites": ["excluded.example"], "authors": ["Someone"],
                            "topics": ["A particular exposition"]},
             "overrides": {"grade.sol": {"level": "standard"}},
@@ -120,6 +121,10 @@ class PipelineTest(unittest.TestCase):
             statement.write_text("theorem Demo.root : True := trivial", encoding="utf-8")
         for variants in job.outputs:
             destination = variants[-1]  # Use drafts/ for the known writer slips.
+            if destination.name == pipeline.EDITS or (
+                job.step in pipeline.PRESERVATION_STEPS and destination == job.outputs[-1][0]
+            ):
+                continue  # This stand-in writes only model-owned outputs.
             if destination.name in {"report.md", "r0.json", "r0.md", "paper.tex", "paper.pdf", "package-files.md"}:
                 continue  # The pipeline generates this from the model log.
             if destination.name in {"slices", "statements"}:
@@ -150,7 +155,20 @@ class PipelineTest(unittest.TestCase):
             (job.folder / level_file).write_text(json.dumps(LEVELS_JSON))
         if job.step == "skeleton":
             (job.folder / "skeleton.md").write_text("Units: Demo.root\n")
-        if job.step in pipeline.PRESERVATION_STEPS | {"citefinal"}:
+        if job.step in pipeline.PRESERVATION_STEPS:
+            source = (job.folder / job.inputs[-1][1]).read_text().splitlines()
+            paragraphs = {
+                "v7": "**The idea in brief.** Test thesis.",
+                "scope": "### Scope: what this theorem does not do\n\nTest scope.\n\n"
+                         "**Role in the whole proof.** Test role.",
+                "supply": "**Where the hypothesis comes from.** Test supply.",
+                "skeleton": "Test skeleton.",
+            }
+            edits = [] if job.step == "chase" else [
+                {"line": 1, "after": source[0], "insert": paragraphs[job.step]}
+            ]
+            (job.folder / pipeline.EDITS).write_text(json.dumps(edits))
+        if job.step == "citefinal":
             job.outputs[-1][0].write_bytes((job.folder / job.inputs[-1][1]).read_bytes())
         if job.step == "citecheck":
             (job.folder / "citation-check.md").write_text(initial_ledger())
@@ -443,6 +461,705 @@ url = "https://example.org/other"
                     with self.assertRaisesRegex(pipeline.PipelineError, f"{key} must be a positive integer"):
                         pipeline.Config(self.data | {key: cap}, self.base)
 
+    def test_rewrite_hands_the_accepted_draft_or_revision_to_every_check(self):
+        original = ("# Addition\n\n**Theorem 1.** The sum is even.\n\n"
+                    "## Calculation\n\n**Proof.** The sum is twice the first term. ∎\n\n$$s=2a$$\n\n"
+                    "## Setting\n\nBoth terms are equal.\n")
+        moved = ("# Addition\n\n**Theorem 1.** The sum is even.\n\n"
+                 "## Equal terms\n\nBoth terms are equal.\n\n"
+                 "## Calculation\n\n**Proof.** The sum is twice the first term. ∎\n\n$$s=2a$$\n")
+        for mode in ("move", "fallback", "retry-exit", "retry-timeout", "mechanical", "audit",
+                     "audit-missing", "restore-timeout", "restore-gut"):
+            invalid = mode in {"fallback", "retry-exit", "retry-timeout"}
+            has_candidates = mode in {"audit", "audit-missing", "restore-timeout", "restore-gut"}
+            with self.subTest(mode=mode):
+                data = self.data | {"target": f"rewrite-{mode}",
+                                    "steps": ["rewrite", "citecheck", "audit2", "gate"]}
+                cfg = pipeline.Config(data, self.base)
+                driver = pipeline.Pipeline(cfg)
+                driver.manifest = cfg.work / "build-manifest.json"
+                self.config = cfg
+                revised = cfg.folder("revise")
+                paths = {
+                    cfg.planner / "units4.json": "{}",
+                    revised / "assembled-v12.md": original,
+                    revised / "concordance.md": "Theorem 1 is recorded here.\n",
+                    revised / "revise-log.md": "Reviewed.",
+                    revised / "review/one/r0.json": '{"findings":[]}',
+                    revised / "reader-reports/report-1.md": "Explain why doubling matters.",
+                    revised / "step-manifest.json": json.dumps({"inputs": {
+                        "review/one/r0.json": "fixture",
+                        "reader-reports/report-1.md": "fixture",
+                    }}),
+                }
+                staged = {
+                    "strategy": ("strategy.json",), "scope": ("scope.json",), "supply": ("supply.json",),
+                    "why": ("why5-a.json",), "digest": ("digest.json", "digest.md"),
+                    "v7": ("digest-v7.json", "digest-v7.md"), "skeleton": ("skeleton.md",),
+                    "related": ("related-work.md",), "lit": ("lit.json", "lit.md"),
+                }
+                evidence = [name for names in staged.values() for name in names]
+                for stage, names in staged.items():
+                    paths.update({cfg.folder(stage) / name: name for name in names})
+                for path, contents in paths.items():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(contents)
+                checks = []
+                draft = moved.replace("$$s=2a$$", "") if invalid else moved
+                restored = moved
+                if mode == "mechanical":
+                    restored = moved.replace("## Equal terms", "Pair the terms to exhibit a double.\n\n## Equal terms")
+                    draft = restored.replace("The sum is even.", "The sum is odd.")
+                if has_candidates:
+                    draft = moved.replace("Both terms are equal.", "The two summands coincide.").replace(
+                        "The sum is twice the first term.", "Do not expand the sum.")
+                rewritten = original if invalid else restored if mode == "mechanical" else draft
+                attempts = []
+
+                def provider(job):
+                    if job.step == "rewrite":
+                        for name in evidence:
+                            self.assertEqual((job.folder / name).read_text(), name)
+                        self.assertEqual((job.folder / "reader-reports/report-1.md").read_text(),
+                                         "Explain why doubling matters.")
+                        self.assertEqual((job.folder / "review/one/r0.json").read_text(), '{"findings":[]}')
+                        self.assertEqual((job.folder / "previous/concordance.md").read_text(),
+                                         "Theorem 1 is recorded here.\n")
+                        self.assertTrue((job.folder / "facts.md").read_text())
+                        self.assertEqual(json.loads((job.folder / "route.json").read_text())["root"], "Demo.root")
+                        attempts.append("restore" if job.loss_repair else "retry" if job.retry else "initial")
+                        if job.retry:
+                            self.assertEqual(job.outputs[-1][0].read_text(), draft)
+                            self.assertEqual((job.folder / "rewrite-rejected.md").read_text(), draft)
+                            self.assertIn("Displayed formula missing", (job.folder / "rewrite-errors.md").read_text())
+                            if mode == "retry-exit":
+                                return 1
+                            if mode == "retry-timeout":
+                                raise subprocess.TimeoutExpired("fake worker", 1)
+                        if job.loss_repair:
+                            from rewrite_guard import CANDIDATES
+                            candidates = pipeline.read_record(job.folder / CANDIDATES)["candidates"]
+                            self.assertIn("Both terms are equal.", {row["old"] for row in candidates})
+                            self.assertTrue(any("The sum is twice the first term." in row["old"] for row in candidates))
+                            self.assertEqual(job.outputs[-1][0].read_text(), draft)
+                            if mode in {"restore-timeout", "restore-gut"}:
+                                job.outputs[-1][0].write_text(draft.replace(
+                                    "The two summands coincide.", "").replace("Do not expand the sum.", ""))
+                                if mode == "restore-timeout":
+                                    raise subprocess.TimeoutExpired("fake restore worker", 1)
+                                return 0
+                        job.outputs[-1][0].write_text(draft)
+                        (job.folder / "concordance.md").write_text("Theorem 1 is recorded here.\n")
+                        (job.folder / "rewrite-log.md").write_text("The calculation is under Calculation.\n")
+                    else:
+                        self.assertEqual((job.folder / "assembled-v13.md").read_text(), rewritten)
+                        checks.append(job.step)
+                        if job.step == "citecheck":
+                            (job.folder / "citation-check.md").write_text(initial_ledger())
+                        elif has_candidates and job.step == "audit2":
+                            from rewrite_guard import CANDIDATES
+                            candidates = pipeline.read_record(job.folder / CANDIDATES)["candidates"]
+                            omitted = next(row for row in candidates if "twice the first term" in row["old"])
+                            if job.retry:
+                                self.assertIn(omitted["id"], job.task.read_text())
+                                report = (
+                                    f"- **Loss {omitted['id']}:** LOST | Restore the doubling step."
+                                    if mode == "audit" else "")
+                            else:
+                                report = "\n".join(
+                                    f"- **Loss {row['id']}:** PRESENT | Lines 5–7 give the same equality."
+                                    for row in candidates if row != omitted)
+                            job.log.write_text("[codex] finished\n" + report + "\n")
+                        else:
+                            job.log.write_text("[codex] finished\nPASS\n")
+                    return 0
+
+                from estimate import estimate
+                with patch.object(pipeline, "run_codex", side_effect=provider):
+                    forecast = estimate(driver, cfg.steps, (), [], False)
+                    self.assertEqual(forecast["calls_per_role"]["rewrite"], [1, 3])
+                    if has_candidates:
+                        with self.assertRaisesRegex(pipeline.PipelineError, "Gate has unresolved findings"):
+                            driver.run(cfg.steps)
+                    else:
+                        driver.run(cfg.steps)
+                expected = ["citecheck", "audit2"] + ["audit2"] * int(has_candidates) + ["gate", "gate"]
+                self.assertEqual(checks, expected)
+                rewrite = cfg.folder("rewrite")
+                self.assertEqual((rewrite / "assembled-v13.md").read_text(), rewritten)
+                if invalid:
+                    self.assertEqual(attempts, ["initial", "retry"])
+                    explanation = {"fallback": "Displayed formula missing", "retry-exit": "provider exited 1",
+                                   "retry-timeout": "timed out"}[mode]
+                    self.assertIn(explanation, (rewrite / "rewrite-log.md").read_text())
+                    warning = "WARNING: rewrite rejected, revised draft kept (1 losses)"
+                    self.assertIn(warning, (cfg.work / "ISSUES.md").read_text())
+                    self.assertIn(warning, (cfg.work / f"{cfg.target}-pipeline-log.md").read_text())
+                elif has_candidates:
+                    self.assertEqual(attempts, ["initial", "restore"])
+                    if mode.startswith("restore-"):
+                        self.assertIn("targeted rewrite restore rejected",
+                                      (cfg.work / f"{cfg.target}-pipeline-log.md").read_text())
+                    for folder, _ in cfg.job_folders("gate", 1):
+                        report = (folder / "report.md").read_text()
+                        self.assertIn("Restore the doubling step." if mode == "audit"
+                                      else "Audit supplied no usable disposition.", report)
+                        self.assertIn("The sum is twice the first term.", report)
+                        self.assertNotIn("Both terms are equal.", report)
+                else:
+                    self.assertEqual(attempts, ["initial"])
+                    self.assertEqual((rewrite / "rewrite-log.md").read_text(),
+                                     "The calculation is under Calculation.\n")
+
+    def claimcheck_fixture(self, draft, original="# Proof\n\nThe original proof remains here.\n", *, models=None,
+                           settings=None):
+        cfg = pipeline.Config(self.data | {"steps": ["rewrite", "claimcheck"], "overrides": {}}
+                              | (settings or {}), self.base, models)
+        driver = pipeline.Pipeline(cfg)
+        driver.manifest = cfg.work / "build-manifest.json"
+        revised = cfg.folder("revise") / "assembled-v12.md"
+        rewritten = cfg.folder("rewrite") / "assembled-v13.md"
+        inputs = {revised: original, rewritten: draft, cfg.planner / "units4.json": "{}"}
+        for role, files in {"scope": ("scope.json",), "supply": ("supply.json",), "strategy": ("strategy.json",),
+                            "why": ("why5-a.json",), "related": ("related-work.md",), "lit": ("lit.json", "lit.md")}.items():
+            inputs.update({cfg.folder(role) / name: role for name in files})
+        for path, text in inputs.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return cfg, driver
+
+    def test_claimcheck_old_examples_and_required_passages_in_new_runs_only(self):
+        old = ("# Proof\n\n"
+               "<!-- exposition:required -->\n\nThe pivot must be negative.\n\n"
+               "<!-- /exposition:required -->\n\n"
+               "## Worked example\n\nWith entries 1 and 2, their sum is 4.\n\n"
+               "## Consequences\n\nAn unrelated old sentence stays here.\n")
+        for settings, wanted in (({}, ["A new consequence follows."]),
+                                 ({"hardest_step_checks": True},
+                                  ["The pivot must be negative.", "With entries 1 and 2, their sum is 4.",
+                                   "A new consequence follows."])):
+            with self.subTest(settings=settings):
+                draft = old + "\nA new consequence follows.\n"
+                cfg, driver = self.claimcheck_fixture(draft, old, settings=settings)
+                seen, prompts = [], []
+
+                def provider(job):
+                    items = json.loads((job.folder / "claims.json").read_text())
+                    seen.extend(row["text"] for row in items)
+                    prompts.append(job.task.read_text())
+                    job.log.write_text("[codex] finished\n" + json.dumps({"verdicts": [
+                        dict(id=row["id"], status="supported", evidence="Fixture evidence.")
+                        for row in items]}) + "\n")
+                    return 0
+
+                with patch.object(pipeline, "run_codex", side_effect=provider):
+                    driver.run(["claimcheck"], force={"claimcheck"})
+                self.assertEqual(seen, wanted)
+                task, = prompts
+                self.assertEqual("Compare its hypotheses and quantifiers" in task, bool(settings))
+                self.assertEqual("Check claims introduced by the rewrite" in task, not settings)
+                self.assertEqual((cfg.folder("claimcheck") / "assembled-v14.md").read_text(), draft)
+
+    def test_strategy_retries_a_missing_hardest_step_and_accepts_an_explained_gap(self):
+        cfg = pipeline.Config(self.data | {"steps": ["strategy"], "hardest_step_checks": True}, self.base)
+        driver = pipeline.Pipeline(cfg)
+        cfg.planner.mkdir(parents=True)
+        (cfg.planner / "slices").mkdir()
+        (cfg.planner / "plan4.md").write_text("The proof uses pairing.")
+        for step, names in {"why": ("why5-a.json", "why5-a.md"), "related": ("related-work.md",)}.items():
+            cfg.folder(step).mkdir(parents=True)
+            for name in names:
+                (cfg.folder(step) / name).write_text("Pairing evidence.")
+        hardest = [{"step": "Pair the lists", "why_hard": "Their sizes can differ",
+                    "model_calculation": None, "survives": "The matching criterion",
+                    "unexplained": "No smaller case explains how the second list is chosen."}]
+        replies = iter([{"decisions": []}, {"decisions": [], "hardest_steps": hardest}])
+
+        def provider(job):
+            if job.retry:
+                self.assertIn("hardest_steps must contain one to three entries", job.task.read_text())
+            for group in job.outputs:
+                group[0].write_text("Pairing notes.\n")
+            job.outputs[0][0].write_text(json.dumps(next(replies)))
+            job.log.write_text("[codex] finished\nWritten.\n")
+            return 0
+
+        with patch.object(pipeline, "run_codex", side_effect=provider):
+            driver.run(["strategy"])
+        self.assertEqual(json.loads((cfg.folder("strategy") / "strategy.json").read_text())["hardest_steps"],
+                         hardest)
+
+    def test_gatefix_claim_reaches_next_gate_as_blocking_finding(self):
+        original = "# Proof\n\nThe bound follows.\n"
+        cfg, driver = self.claimcheck_fixture(original, original, settings={
+            "hardest_step_checks": True, "steps": ["rewrite", "claimcheck", "gate", "gatefix"],
+            "max_gate_rounds": 1, "gate_convergence": True,
+        })
+        hardest = {"hardest_steps": [{"step": "Match the two lists", "why_hard": "Pairing may fail",
+                    "model_calculation": "The two pairs cancel.", "survives": "The pairing", "unexplained": "none"}]}
+        (cfg.folder("strategy") / "strategy.json").write_text(json.dumps(hardest))
+        cfg.folder("citecheck").mkdir()
+        (cfg.folder("citecheck") / "citation-check.md").write_text(initial_ledger())
+        new_claim = "Four entries always cancel."
+        (cfg.folder("route")).mkdir()
+        (cfg.folder("route") / "route.json").write_text("{}")
+        (cfg.folder("audit2")).mkdir()
+        (cfg.folder("audit2") / "report.md").write_text("No objection.\n")
+        (cfg.folder("lit") / "lit.md").write_text("The literature proves cancellation in pairs.\n")
+        assembly = cfg.folder("rewrite") / "assembled-v13.md"
+        for step in ("citecheck", "audit2"):
+            (cfg.folder(step) / "step-manifest.json").write_text(json.dumps({
+                "inputs": {assembly.name: pipeline.input_hash(assembly, "test")}}))
+        planned = []
+
+        def provider(job):
+            if job.step == "gate":
+                self.assertEqual(json.loads((job.folder / "strategy.json").read_text()), hardest)
+                prompt = job.task.read_text()
+                self.assertIn("Check each entry in strategy.json’s hardest_steps", prompt)
+                self.assertIn("A missing or stated-only calculation is a BLOCKING finding.", prompt)
+                if job.gate_round == 1:
+                    reply = "FAIL\n\nFinding G1: BLOCKING\nDraft sentence: The bound follows.\nExplain this bound.\n"
+                else:
+                    reply = recheck_report(resolved=ROUND_ONE_FINDINGS)
+            elif job.step == "gatefix":
+                job.outputs[-1][0].write_text(original + "\n" + new_claim + "\n")
+                job.outputs[0][0].write_text("Edited lines: 3\n")
+                job.outputs[1][0].write_text("No ideas removed.\n")
+                reply = "Written."
+            else:
+                rows = json.loads((job.folder / "claims.json").read_text())
+                self.assertEqual([row["text"] for row in rows], [new_claim])
+                reply = json.dumps({"verdicts": [dict(id=rows[0]["id"], status="false",
+                                                     evidence="Cancellation requires opposite signs.")]})
+            planned.append(job.name)
+            job.log.write_text("[codex] finished\n" + reply + "\n")
+            return 0
+
+        from estimate import estimate
+        with patch.object(driver, "prepare_route"), patch.object(pipeline, "run_codex", side_effect=provider):
+            forecast = estimate(driver, ["gate", "gatefix"], (), [], False)
+            driver.run(["gate", "gatefix"], continue_on_gate_fail=True)
+        self.assertEqual(forecast["calls_per_role"]["claimcheck/gatefix"], [0, None])
+        self.assertEqual(len([name for name in planned if name.startswith("claimcheck")]), 1)
+        for folder, _ in cfg.job_folders("gate", 2):
+            report = (folder / "report.md").read_text()
+            self.assertIn("Finding NewClaimG1C2: BLOCKING", report)
+            self.assertIn(f"Draft sentence: {new_claim}", report)
+
+    def test_citefinal_claim_gets_one_repair_and_open_issue_across_resume(self):
+        original = "# Proof\n\nThe bound follows.\n"
+        cfg, driver = self.claimcheck_fixture(original, original, settings={
+            "hardest_step_checks": True, "steps": ["rewrite", "claimcheck", "citefinal"],
+        })
+        new_claim = "Taylor proved the sharp bound in 1998."
+        repaired = "Taylor proved the sharp bound."
+        supported = "The comparison uses a finite list."
+        history = cfg.folder("claimcheck")
+        history.mkdir()
+        (history / "claimcheck.json").write_text(json.dumps({"supported": [["sentence", supported]]}))
+        (cfg.folder("lit") / "lit.md").write_text("Abstract only: Taylor studies bounds.\n")
+        calls = []
+        pause = True
+
+        def provider(job):
+            nonlocal pause
+            if job.step == "citefinal":
+                job.outputs[0][0].write_text(EMPTY_CITATION_LEDGER)
+                job.outputs[-1][0].write_text(f"{original}\n{new_claim} {supported}\n")
+                reply = "Written."
+            else:
+                self.assertEqual((job.folder / "citations-final.md").read_text(), EMPTY_CITATION_LEDGER)
+                rows = json.loads((job.folder / "claims.json").read_text())
+                item, = rows
+                if "/repair-" in job.grader:
+                    self.assertEqual(item["text"], new_claim)
+                    reply = json.dumps({"edits": [dict(id=item["id"], replacement=repaired)]})
+                else:
+                    if job.grader.startswith("round-2"):
+                        self.assertEqual(item["text"], repaired)
+                        if pause:
+                            pause = False
+                            raise pipeline.RunPaused("Interrupted before the recheck")
+                    else:
+                        self.assertEqual(item["text"], new_claim)
+                    reply = json.dumps({"verdicts": [dict(id=item["id"], status="unsupported",
+                                                         evidence="lit.md:1 gives no sharp constant.")]})
+            calls.append(job.name)
+            job.log.write_text("[codex] finished\n" + reply + "\n")
+            return 0
+
+        from estimate import estimate
+        with patch.object(pipeline, "run_codex", side_effect=provider):
+            forecast = estimate(driver, ["citefinal"], (), [], False)
+            with self.assertRaisesRegex(pipeline.RunPaused, "before the recheck"):
+                driver.run(["citefinal"])
+            driver.run(["citefinal"])
+            driver.run(["citefinal"])
+        self.assertEqual(forecast["calls_per_role"]["claimcheck/citefinal"], [0, None])
+        self.assertEqual(calls, ["citefinal", "claimcheck/round-1/check-001",
+                                 "claimcheck/round-1/repair-001", "claimcheck/round-2/check-001"])
+        self.assertEqual((cfg.folder("citefinal") / "assembled-v14.md").read_text(),
+                         f"{original}\n{repaired} {supported}\n")
+        issues = (cfg.work / "ISSUES.md").read_text()
+        self.assertIn("Final citation claims remain open", issues)
+        self.assertIn(f"{repaired} lit.md:1 gives no sharp constant.", issues)
+
+    def test_provider_limit_and_login_pause_claimcheck_without_receipts(self):
+        from types import MethodType
+        from portable_build import PortablePipeline
+
+        draft = "# Proof\n\nHere is a new assertion.\n"
+        models = Path(__file__).parent / "fixtures/claude-routing.toml"
+        cfg, driver = self.claimcheck_fixture(draft, models=models)
+        driver.dispatch = MethodType(PortablePipeline.dispatch, driver)
+        driver.attempts = SimpleNamespace(worker=lambda job: job, invoke=lambda job, work: work())
+        driver.environments = {cfg.settings("claimcheck"): {}}
+        outcome = "limit"
+
+        def provider(job, *args, **kwargs):
+            if outcome == "limit":
+                job.log.write_text('{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}\n')
+                return 1
+            if outcome == "login":
+                job.log.write_text("Not logged in. Please run /login.\n")
+                return 1
+            packet = json.loads((job.folder / "claims.json").read_text())
+            payload = {"verdicts": [dict(id=row["id"], status="supported", evidence="The proof gives it.")
+                                    for row in packet]}
+            job.log.write_text(json.dumps([
+                {"type": "system", "subtype": "init", "apiKeySource": "none"},
+                {"type": "result", "subtype": "success", "result": json.dumps(payload)},
+            ]))
+            return 0
+
+        folder = cfg.folder("claimcheck")
+        with patch("portable_build.run_claude", side_effect=provider):
+            for outcome, expected in (("limit", "usage limit"), ("login", "login")):
+                with self.assertRaisesRegex(pipeline.RunPaused, expected):
+                    driver.run(["claimcheck"])
+                self.assertEqual(list(folder.rglob("reply.json")), [])
+                self.assertTrue((folder / ".incomplete").exists())
+            outcome = "ok"
+            driver.run(["claimcheck"])
+        self.assertEqual((folder / "assembled-v14.md").read_text(), draft)
+        report = json.loads((folder / "claimcheck.json").read_text())
+        self.assertEqual((report["checked"], report["findings"]), (1, []))
+        self.assertEqual(len(list(folder.rglob("reply.json"))), 1)
+
+    def test_claimcheck_sends_compact_batches_and_retries_only_unreadable_ids(self):
+        draft = "# Proof\n\n" + " ".join(f"Claim number {i} is true." for i in range(210)) + "\n"
+        cfg, driver = self.claimcheck_fixture(draft)
+        first_ids = {}
+        retry_ids = {}
+
+        def provider(job):
+            packet = json.loads((job.folder / "claims.json").read_text())
+            paper = (job.folder / "manuscript.md").read_text()
+            self.assertEqual(paper.splitlines()[0], "1 | # Proof")
+            self.assertEqual(paper.splitlines()[2], "3 | " + draft.splitlines()[2])
+            for row in packet:
+                self.assertEqual(set(row), {"id", "kind", "first", "last", "text"})
+                self.assertEqual((row["first"], row["last"]), (3, 3))
+            name = job.grader.split("/")[-1]
+            is_retry = name.endswith("-retry")
+            batch = int(name.removesuffix("-retry").rsplit("-", 1)[-1])
+            ids = [row["id"] for row in packet]
+            (retry_ids if is_retry else first_ids)[batch] = ids
+            if not is_retry and batch == 2:
+                raise subprocess.TimeoutExpired("fake worker", 1)
+            if not is_retry and batch in {1, 3} or is_retry and batch == 3:
+                ids = ids[1:]
+            raw = r'{"verdicts":[' + ",".join(
+                r'{"id":"' + ident + r'","status":"supported","evidence":"Use $x\le 2$."}' for ident in ids
+            ) + "]}"
+            job.log.write_text("[codex] finished\n" + raw + "\n")
+            return 0
+
+        with patch.object(pipeline, "run_codex", side_effect=provider):
+            driver.run(["claimcheck"])
+        self.assertEqual([len(ids) for ids in first_ids.values()], [100, 100, 10])
+        self.assertEqual(retry_ids, {1: first_ids[1][:1], 2: first_ids[2], 3: first_ids[3][:1]})
+        folder = cfg.folder("claimcheck")
+        self.assertFalse((folder / "round-1/check-002/reply.json").exists())
+        report = json.loads((folder / "claimcheck.json").read_text())
+        self.assertEqual([(row["id"], row["status"]) for row in report["findings"]],
+                         [(first_ids[3][0], "unchecked")])
+
+    def test_claimcheck_batches_the_rewrite_repairs_and_rechecks_only_changed_items(self):
+        cfg = pipeline.Config(self.data | {"steps": ["rewrite", "claimcheck", "citecheck", "audit2", "gate"],
+                                          "max_gate_rounds": 0}, self.base)
+        driver = pipeline.Pipeline(cfg)
+        driver.manifest = cfg.work / "build-manifest.json"
+        original = "# Proof\n\nThe original proof remains here.\n"
+        draft = (original + "\nThe factor is $4$. The bound is unique.\n\n"
+                 "| Object | Value |\n| --- | --- |\n| Size | 40 |\n\n"
+                 "$$x=x+0$$\n\n" + "\n\n".join(f"Unchanged after check {n}." for n in range(52)) + "\n")
+        revised = cfg.folder("revise") / "assembled-v12.md"
+        rewritten = cfg.folder("rewrite") / "assembled-v13.md"
+        inputs = {
+            revised: original, rewritten: draft, revised.with_name("concordance.md"): "Revision locators.\n",
+            rewritten.with_name("concordance.md"): "Rewrite locators.\n",
+            cfg.planner / "units4.json": "{}",
+        }
+        evidence = {
+            "scope": "scope.json", "supply": "supply.json", "strategy": "strategy.json",
+            "why": "why5-a.json", "related": "related-work.md", "lit": "lit.json",
+        }
+        for step, name in evidence.items():
+            inputs[cfg.folder(step) / name] = step
+        inputs[cfg.folder("lit") / "lit.md"] = "The literature evidence."
+        for file, value in inputs.items():
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(value)
+        checked, rechecked, downstream = [], [], []
+
+        def provider(job):
+            if job.step == "claimcheck":
+                self.assertEqual(job.model, cfg.settings("strategy").model)
+                packet = json.loads((job.folder / "claims.json").read_text())
+                paper = (job.folder / "manuscript.md").read_text()
+                for step, name in evidence.items():
+                    self.assertEqual((job.folder / name).read_text(), step)
+                for row in packet:
+                    excerpt = "\n".join(line.partition(" | ")[2]
+                                        for line in paper.splitlines()[row["first"] - 1:row["last"]])
+                    self.assertIn(row["text"], excerpt)
+                if "/repair-" in job.grader:
+                    self.assertEqual({row["text"] for row in packet}, {"The factor is $4$.", "The bound is unique."})
+                    result = {"edits": [{"id": row["id"], "replacement": "The factor is $2$."
+                                         if "factor" in row["text"] else "Equality occurs only once."}
+                                        for row in packet]}
+                else:
+                    self.assertLessEqual(len(packet), 100)
+                    ordered = rechecked if job.grader.startswith("round-2") else checked
+                    if not job.grader.endswith("-retry"):
+                        ordered.extend((row["kind"], row["text"]) for row in packet)
+                    result = {"verdicts": [dict(id=row["id"],
+                        status="false" if row["text"] == "The factor is $4$." else
+                               "unsupported" if row["text"] in {"The bound is unique.", "Equality occurs only once."}
+                               else "supported",
+                        evidence="The calculation gives a factor of two." if "factor" in row["text"]
+                                 else "No uniqueness assertion is recorded."
+                                 if row["text"] in {"The bound is unique.", "Equality occurs only once."}
+                                 else "The staged proof supplies the identity.")
+                        for row in packet if row["text"] != "| Size | 40 |"]}
+                job.log.write_text("[codex] finished\n" + json.dumps(result) + "\n")
+            else:
+                received = (job.folder / "assembled-v14.md").read_text()
+                self.assertEqual(received, draft.replace("The factor is $4$.", "The factor is $2$.")
+                                 .replace("The bound is unique.", "Equality occurs only once."))
+                if job.step == "audit2":
+                    self.assertFalse((job.folder / "claims.json").exists())
+                downstream.append(job.step)
+                if job.step == "citecheck":
+                    (job.folder / "citation-check.md").write_text(initial_ledger())
+                else:
+                    job.log.write_text("[codex] finished\nPASS\n")
+            return 0
+
+        from estimate import estimate
+        selected = ["claimcheck", "citecheck", "audit2", "gate"]
+        with patch.object(pipeline, "run_codex", side_effect=provider):
+            quote = estimate(driver, selected, (), [], False)
+            self.assertEqual(quote["calls_per_role"]["claimcheck"], [1, None])
+            driver.run(selected)
+        self.assertEqual(len(checked), 57)
+        self.assertIn(("table row", "| Size | 40 |"), checked)
+        self.assertIn(("display", "$$x=x+0$$"), checked)
+        self.assertEqual(rechecked, [("sentence", "The factor is $2$."), ("sentence", "Equality occurs only once.")])
+        self.assertEqual(downstream, ["citecheck", "audit2", "gate", "gate"])
+        for folder, _ in cfg.job_folders("gate", 1):
+            report = (folder / "report.md").read_text()
+            self.assertIn("Unsupported: No uniqueness assertion is recorded.", report)
+            self.assertIn("Unchecked: The checker supplied no usable ruling.", report)
+            self.assertIn("Draft sentence: Equality occurs only once.", report)
+            self.assertNotIn("Draft sentence: The factor is $4$.", report)
+
+    def test_claimcheck_model_can_be_overridden_independently(self):
+        overrides = {"claimcheck": {"level": "light"}}
+        config = pipeline.Config(self.data | {"overrides": overrides}, self.base)
+        self.assertEqual(config.settings("claimcheck"), config.models.resolve("light"))
+        self.assertEqual(config.settings("strategy"), config.models.resolve("intensive"))
+        self.assertEqual(config.settings("rewrite"), config.models.resolve("intensive"))
+
+    def test_declared_required_parts_are_exempt_and_reader_copy_is_clean(self):
+        from manuscript_layout import candidate_findings
+
+        words = " ".join(["a structural explanation"] * 75)
+        draft = ("# Paper\n\n<!-- exposition:required -->\n\n## Optional argument\n\n"
+                 f"{words}.\n\n<!-- /exposition:required -->\n\n"
+                 "## Optional note\n\nA different argument.\n")
+        plain = draft.replace("<!-- exposition:required -->", "").replace("<!-- /exposition:required -->", "")
+        marked, total = pipeline.optional_material_counts(draft, protect_examples=True)
+        unmarked, plain_total = pipeline.optional_material_counts(plain, protect_examples=True)
+        self.assertEqual((marked, unmarked, total, plain_total), (5, 232, 233, 233))
+        self.assertFalse(any(row.check == "paragraph" for row in candidate_findings(draft, {})))
+        self.assertTrue(any(row.check == "paragraph" for row in candidate_findings(plain, {})))
+
+        driver = pipeline.Pipeline(self.config)
+        source = self.config.folder("citefinal") / "assembled-v15.md"
+        source.parent.mkdir(parents=True)
+        source.write_text(draft)
+        driver.run_credits(source)
+        reading_copy = (self.config.folder("credits") / "assembled.md").read_text()
+        self.assertTrue(reading_copy.endswith(plain))
+        self.assertNotIn("exposition:required", reading_copy)
+
+    def test_outline_list_counts_each_item_as_a_paragraph(self):
+        from manuscript_layout import candidate_findings
+
+        item = " ".join(["one dependency"] * 75)
+        outline = f"## Argument\n\n1. {item}.\n2. {item}.\n"
+        merged = outline.replace("\n2. ", " ")
+        self.assertFalse(any(row.check == "paragraph" for row in candidate_findings(outline, {})))
+        self.assertTrue(any(row.check == "paragraph" for row in candidate_findings(merged, {})))
+
+    def test_reader_finding_for_missing_connections_holds_the_draft(self):
+        driver = pipeline.Pipeline(self.config)
+        report = self.config.folder("gate") / "example-deep" / "report.md"
+        report.parent.mkdir(parents=True)
+        other = report.parent.with_name("example-standard") / "report.md"
+        other.parent.mkdir()
+        report.write_text("FAIL\n\nFinding RequiredExposition1: BLOCKING\nWrite the missing proof outline.\n")
+        other.write_text("PASS\n")
+        driver.check_release_gate(True)
+        self.assertIn("RequiredExposition1", (self.config.work / "ISSUES.md").read_text())
+        with self.assertRaisesRegex(pipeline.RunPaused, "Required exposition remains open"):
+            driver.check_release_gate(True, paper=True)
+        report.write_text("PASS\n")
+        driver.check_release_gate(True, paper=True)
+        issue = (self.config.work / "ISSUES.md").read_text()
+        self.assertIn("Required exposition resolved by the draft gate.", issue)
+        self.assertNotIn("Required exposition remains open", issue)
+
+    def test_gate_inputs_include_strategy_evidence_for_all_editors_and_readers(self):
+        cfg = pipeline.Config(self.data | {"steps": list(pipeline.ORDER)}, self.base)
+        draft = cfg.folder("writer") / "assembled.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("# Proof\n")
+        evidence = {"strategy.json": "strategy", "scope.json": "scope", "supply.json": "supply"}
+        for name, step in evidence.items():
+            target = cfg.folder(step) / name
+            target.parent.mkdir()
+            target.write_text(f"Evidence for {step}")
+        driver = pipeline.Pipeline(cfg)
+        for step, round_number in [("revise", None), ("gate", 1), ("gate", 2), ("gatefix", 2)]:
+            with self.subTest(step=step, round=round_number):
+                job = driver.jobs(step, planning=True, gate_round=round_number, assembly=draft)[0]
+                actual = {dest: source.read_text() for source, dest in job.inputs if dest in evidence}
+                self.assertEqual(actual, {name: f"Evidence for {source}" for name, source in evidence.items()})
+
+    def test_old_gatefix_contract_does_not_inherit_the_new_role_rule(self):
+        legacy = pipeline.Config(self.data | {"contract_cards": True}, self.base)
+        modern = pipeline.Config(self.data | {"contract_cards": True, "steps": list(pipeline.ORDER)}, self.base)
+        old, new = (pipeline.Pipeline(cfg).jobs("gatefix", planning=True)[0].prompt.partition("# Release fixes")[0]
+                    for cfg in (legacy, modern))
+        self.assertIn("caller and supplier walkthroughs in Context", old)
+        self.assertIn("write missing required exposition", new)
+        self.assertNotIn("caller and supplier walkthroughs in Context", new)
+
+    def test_gatefix_shrink_guard_counts_marked_role_after_context(self):
+        first = "## Proof\n\nThe result follows.\n\n## Context\n\nBackground.\n"
+        old = first + "\n<!-- exposition:required -->\n\n## Role\n\nThe application uses this bound directly.\n\n<!-- /exposition:required -->\n"
+        diff = pipeline.gatefix_length_diff(self.base / "before.md", old, self.base / "after.md",
+                                            first, .25, proof_only=True)
+        self.assertIn("statement and proof shrank", diff[0])
+        self.assertIn("The application uses this bound directly.", diff[1])
+
+    def test_gatefix_optional_cut_does_not_exempt_marked_text_from_edit_guard(self):
+        source = self.base / "before.md"
+        text = ("# Proof\n\nThis sentence stays.\n\n<!-- exposition:required -->\n\n"
+                "One required sentence goes. Another required sentence goes.\n\n<!-- /exposition:required -->\n")
+        source.write_text(text)
+        changed = text.replace("One required sentence goes. Another required sentence goes.", "")
+        counts = {}
+        pipeline.gatefix_sentence_diff(source, pipeline.draft_sentences(text), self.base / "after.md", changed,
+                                       {}, "", counts=counts, cut_citations={"r1/reader/G1": [["Draft lines: 7"]]},
+                                       cut_evidence={"r1/reader/G1": ["Cut the cited lines as redundant."]})
+        self.assertEqual(counts["changed"], 2)
+        plain = pipeline.strip_required_markers(text)
+        source.write_text(plain)
+        pipeline.gatefix_sentence_diff(source, pipeline.draft_sentences(plain), self.base / "after.md",
+                                       pipeline.strip_required_markers(changed), {}, "", counts=counts,
+                                       cut_citations={"r1/reader/G1": [["Draft lines: 7"]]},
+                                       cut_evidence={"r1/reader/G1": ["Cut the cited lines as redundant."]})
+        self.assertEqual(counts["changed"], 0)
+
+    def test_round_two_accepts_a_complete_required_insertion(self):
+        source = self.base / "before.md"
+        old = "# Proof\n\nThis calculation proves the bound.\n"
+        source.write_text(old)
+        new = old + ("\n<!-- exposition:required -->\n\n## Outline\n\n"
+                     "First form the sum. The symmetry cancels opposing terms. Divide by two.\n"
+                     "\n<!-- /exposition:required -->\n")
+        args = source, pipeline.draft_sentences(old), self.base / "after.md", new
+        _, failure = pipeline.gatefix_sentence_diff(*args, {"r1/reader/RequiredExposition1": []}, "")
+        self.assertIsNone(failure)
+        _, failure = pipeline.gatefix_sentence_diff(*args, {"r1/reader/G1": []}, "")
+        self.assertIn("3 of 1 sentences changed", failure[0])
+
+    def test_close_gate_records_required_exposition_and_continues(self):
+        from auto_release import close_gate
+        from review_history import History, seal, workflow
+        from run_pipeline import input_hash
+
+        driver = pipeline.Pipeline(self.config)
+        driver.plan = {}
+        driver.run_dir = self.base
+        driver.manifest = self.base / "build-manifest.json"
+        driver.review_ledger = SimpleNamespace()
+        driver.continue_editorial = True
+        draft = self.config.folder("writer") / "assembled.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("# Manuscript\n\nThe argument needs an outline.\n")
+        for number, (folder, _) in enumerate(self.config.job_folders("gate", 1)):
+            folder.mkdir(parents=True)
+            (folder / draft.name).write_bytes(draft.read_bytes())
+            (folder / "step-manifest.json").write_text(json.dumps({
+                "execution": {"status": "ok"}, "inputs": {draft.name: input_hash(draft, "test")}}))
+            report = "PASS\n" if number else (
+                "FAIL\n\nFinding RequiredExposition1: BLOCKING\nWrite the proof outline.\n")
+            (folder / "report.md").write_text(report)
+        state = {"status": "max-rounds", "round": 1}
+        driver.save_gate_status(state)
+        output = close_gate(driver, state, None)
+        self.assertEqual(output.read_text(), draft.read_text())
+        self.assertIn("Release held until the gate findings are repaired and verified. r1/example-deep/RequiredExposition1",
+                      (self.base / "ISSUES.md").read_text())
+        plan = {"review_workflow": workflow()}
+        seal(self.base, plan)
+        History(self.base, plan, "run").outcome("completed")
+        summary = self.base / "SUMMARY.md"
+        self.assertIn("Required exposition remains open", summary.read_text())
+        with self.assertRaisesRegex(pipeline.RunPaused, "Required exposition remains open"):
+            driver.check_release_gate(False, paper=True)
+
+        draft.write_text("# Manuscript\n\n## Outline\n\nPair the terms to obtain the bound.\n")
+        for folder, _ in self.config.job_folders("gate", 1):
+            (folder / draft.name).write_bytes(draft.read_bytes())
+            (folder / "step-manifest.json").write_text(json.dumps({
+                "execution": {"status": "ok"}, "inputs": {draft.name: input_hash(draft, "test")}}))
+            (folder / "report.md").write_text("PASS\n")
+        driver.save_gate_status({"status": "passed", "round": 1})
+        driver.check_release_gate(False, paper=True)
+        History(self.base, plan, "run").outcome("completed")
+        for path in (summary, self.base / "ISSUES.md"):
+            self.assertNotIn("Required exposition remains open", path.read_text())
+            self.assertIn("Required exposition resolved by the draft gate.", path.read_text())
+
+    def test_old_run_estimate_and_gate_use_the_saved_workflow(self):
+        cfg, steps = self.prepare_gate_loop()
+        driver = pipeline.Pipeline(cfg)
+        driver.manifest = cfg.work / "build-manifest.json"
+        gate = driver.jobs("gate", planning=True)[0]
+        self.assertIn("recommend moving only the upstream derivation", gate.prompt)
+        self.assertFalse(any(dest in {"strategy.json", "supply.json"} for _, dest in gate.inputs))
+        from estimate import estimate
+        quote = estimate(driver, steps[:3], (), [], False)
+        self.assertEqual(set(quote["by_stage"]), {"citecheck", "audit2", "gate"})
+        self.assertEqual(driver.assembly("citecheck").read_text(), "Draft 13\n")
+
     def test_full_run_staging_versions_and_parallel_groups(self):
         self.config = pipeline.Config(self.data | {"main_theorem": "Demo.finish"}, self.base)
         self.config.archive.mkdir()
@@ -493,10 +1210,12 @@ url = "https://example.org/other"
                 self.assertEqual((job.model, job.effort), expected_settings[job.grader])
                 self.assertEqual((job.folder / "assembled-v14.md").read_text(), "Citation-checked exposition\n")
             result = self.fake_runner(job)
-            if job.step in ("writer", "scope", "revise", "gate", "gatefix"):
+            if job.step in ("writer", "scope", "revise", "gate", "gatefix", "papercheck"):
                 self.assertEqual(json.loads((job.folder / "route.json").read_text()), route)
-                if job.step != "gate" or job.gate_round == 1:
-                    self.assertIn("“Role in the whole proof”", job.prompt)
+                if job.step not in {"scope", "papercheck"}:
+                    task = (job.folder / "TASK.md").read_text()
+                    self.assertIn("Display the central construction in its natural form", task)
+                    self.assertIn("Root axiom check:", (job.folder / "facts.md").read_text())
             else:
                 self.assertFalse((job.folder / "route.json").exists())
             if job.step == "scope":
@@ -526,8 +1245,8 @@ url = "https://example.org/other"
                 self.assertEqual((job.folder / filename).read_text(), draft)
                 if job.gate_round == 1:
                     for obligation in (
-                        r"every symbol at its first use",
-                        r"table of every letter used with two meanings",
+                        r"both locations for each notation collision",
+                        r"check each item in the writing brief",
                         r"classify every section as root, context, or padding",
                         r"use `rg`.*callers and upstream declarations for every claim",
                         r"a referee would ask to change first.*rank",
@@ -549,9 +1268,9 @@ url = "https://example.org/other"
                                  "PASS WITH FIXES\nFinding G1: BLOCKING\nCorrect the pinpoint.\n")
                 self.assertEqual((job.folder / "citation-check.md").read_text(), initial_ledger(*(["Confirmed"] * 9), "Could not fetch"))
                 for obligation in (
-                    r"root statement, the notation it needs, and the proof first",
+                    r"introduction and setting followed by the root statement and proof",
                     r"caller walkthrough and the derivation of the hypotheses into a final “context” section",
-                    r"resolve every notation collision",
+                    r"one meaning within a section and its neighbours",
                 ):
                     self.assertRegex(job.prompt.lower(), obligation)
                 (job.folder / "assembled-v13.md").write_text("Release exposition\n")
@@ -576,7 +1295,7 @@ url = "https://example.org/other"
                 self.assertNotIn("Final report", facts)
                 notice = (job.folder / "notice.tex").read_text()
                 self.assertEqual(notice, "This example was prepared using OpenAI models via Codex. "
-                                 "The pipeline did not rebuild the root or run a root axiom check.")
+                                 "See Sources and checking for the scope of proof checking.")
                 for stage in ("grade", "grade-keys"):
                     for folder, _ in self.config.job_folders(stage):
                         self.assertEqual(sorted(p.name for p in folder.glob("*.md")
@@ -605,7 +1324,7 @@ url = "https://example.org/other"
 
         with (patch.object(pipeline, "run_codex", side_effect=parallel_runner),
               patch.object(subprocess, "run", side_effect=latex)):
-            pipeline.Pipeline(self.config).run(pipeline.ORDER)
+            pipeline.Pipeline(self.config).run(self.config.steps)
         self.assertCountEqual(self.calls, [
             *pipeline.ORDER[:pipeline.ORDER.index("review")], "review/example-deep",
             "review/example-standard", "revise", "citecheck", "audit2", "gate-r1/example-deep",
@@ -633,7 +1352,8 @@ url = "https://example.org/other"
             report = self.config.work / f"example-{folder}" / "report.md"
             self.assertEqual(report.read_text(), "Final report\n")
         revision = self.config.folder("revise")
-        self.assertEqual((revision / "previous/assembled-v11.md").read_text(), "mock output")
+        self.assertEqual((revision / "previous/assembled-v11.md").read_bytes(),
+                         (self.config.folder("chase") / "assembled-v11.md").read_bytes())
         self.assertEqual((revision / "report.md").read_text(), "Final report\n")
         self.assertEqual((revision / "units4.json").read_text(), "mock output")
         self.assertEqual((revision / "revise-log.md").read_text(),
@@ -644,7 +1364,8 @@ url = "https://example.org/other"
         for model in ("example-deep", "example-standard"):
             with self.subTest(model=model):
                 review = self.config.folder("review") / model
-                self.assertEqual((review / "assembled-v11.md").read_text(), "mock output")
+                self.assertEqual((review / "assembled-v11.md").read_bytes(),
+                                 (self.config.folder("chase") / "assembled-v11.md").read_bytes())
                 self.assertEqual((review / "report.md").read_text(), "Final report\n")
                 self.assertIn("Review assembled-v11.md", (review / "TASK.md").read_text())
                 self.assertEqual((review / "units4.json").read_text(), "mock output")
@@ -1132,12 +1853,12 @@ url = "https://example.org/other"
                         "restore": "Decision: restored",
                         "replace": "Decision: restored",
                         "wrong_replace": "Decision: restored",
-                        "missing_anchor": "Decision: still missing (anchor did not match exactly one sentence)",
-                        "duplicate_anchor": "Decision: still missing (anchor did not match exactly one sentence)",
+                        "missing_anchor": "anchor did not match exactly one sentence 'An absent sentence.' (0 matches)",
+                        "duplicate_anchor": "anchor did not match exactly one sentence 'The endpoint is closed.' (2 matches)",
                         "invalid": "still missing (repair rejected:",
                         "tamper": "still missing (repair rejected: repair changed staged inputs",
                         "cite": f"kept removed (r1/example-deep/G2: {exception}) — {rationale}",
-                    }.get(outcome, "still missing (invalid exception:"), report)
+                    }.get(outcome, "invalid exception: finding quotation or item-specific reason"), report)
                 self.assertEqual(repair_calls, [("example-standard", "high", cfg.settings("gatefix").family)])
                 applied = outcome in {"restore", "replace", "wrong_replace"}
                 self.assertEqual((fix / "assembled-v14.md").read_text(), restored if applied else fixed)
@@ -1160,7 +1881,7 @@ url = "https://example.org/other"
         self.check_gatefix_loss_repair_isolates_invalid_item(
             {"action": "keep_removed", "finding": "This quotation was never in the finding.",
              "reason": "The positivity of the norm was questioned."},
-            "invalid exception: invalid finding quotation or item-specific reason",
+            r"loss 3: invalid exception: finding quotation or item-specific reason .*Nearest candidate span .*",
         )
 
     def test_gatefix_loss_repair_applies_restores_around_internal_citation(self):
@@ -1313,15 +2034,16 @@ url = "https://example.org/other"
 
     def test_gate_blocks_labelled_optional_material_and_gatefix_can_cut_it(self):
         cfg, steps = self.prepare_gate_loop(max_gatefix_proof_shrink=0.65)
-        proof = "The bound follows from the stated hypothesis.\n\n"
+        proof = "The bound follows from the stated hypothesis.†\n\n"
         references = "## References\n\n" + "Bibliography words " * 100 + "\n"
-        original = (proof + "## Worked examples\n\nSeveral worked cases are optional.\n\n"
-                    + "## Further remarks\n\nA separate estimate (not formalised) can also be cut.\n\n"
+        original = (proof + "## Alternative proof\n\nSeveral worked cases are optional.\n\n"
+                    + "## Further remarks\n\nOptional. A separate estimate can also be cut.\n\n"
                     + references)
         (cfg.folder("revise") / "assembled-v13.md").write_text(original)
         # Keep the non-optional heading as well as the proof.
         revised = proof + "## Further remarks\n\n" + references
         runner = pipeline.Pipeline(cfg)
+        runner.auto_review = True
 
         def worker(job):
             report = "PASS\n"
@@ -1344,7 +2066,7 @@ url = "https://example.org/other"
         self.assertEqual(self.calls.count("gatefix-r1"), 1)
         self.assertEqual((cfg.folder("gatefix-r1") / "assembled-v14.md").read_text(), revised)
         log = (cfg.work / "example-pipeline-log.md").read_text()
-        self.assertIn("gate-r1: BLOCKING: Labelled optional material: 16/25 words (64.0%", log)
+        self.assertIn("gate-r1: BLOCKING: Labelled optional material: 15/24 words (62.5%", log)
 
     def test_gate_blocks_run_file_citations_and_passes_after_minimal_patch(self):
         cfg, steps = self.prepare_gate_loop(max_gatefix_proof_shrink=0.65)
@@ -1361,7 +2083,8 @@ url = "https://example.org/other"
             code = self.gate_loop_worker(job, lambda _: "PASS\n")
             if job.step == "gatefix":
                 for report in sorted(job.folder.glob("gate/*/report.md")):
-                    self.assertIn("Finding RunFileCitation-L3: BLOCKING\nDraft lines: 3", report.read_text())
+                    self.assertIn("Finding RunFileCitation-L3: BLOCKING\nCategory: citation format\nDraft lines: 3",
+                                  report.read_text())
                     self.assertIn("facts.md:3", report.read_text())
                     self.assertIn("route.json", report.read_text())
                 job.outputs[-1][0].write_text(clean)
@@ -1372,6 +2095,57 @@ url = "https://example.org/other"
         self.assertEqual(runner.gate_status()["status"], "passed")
         self.assertEqual(self.calls.count("gatefix-r1"), 1)
         self.assertEqual((cfg.folder("gatefix-r1") / "assembled-v14.md").read_text(), clean)
+
+    def test_gate_repairs_named_assistant_in_verification_prose(self):
+        cfg, steps = self.prepare_gate_loop()
+        claim = "Lean checked the theorem and found only standard Lean axioms."
+        corrected = "A proof assistant checked the theorem and its proof. The examples were outside the scope of that check."
+        original = f"Draft 13\n\n## Sources and checking\n\n{claim}\n"
+        draft = cfg.folder("revise") / "assembled-v13.md"
+        draft.write_text(original)
+        runner = pipeline.Pipeline(cfg)
+
+        def worker(job):
+            report = ("PASS\n" if job.gate_round == 1 else recheck_report(resolved=[
+                ref.replace("/G1", "/FormalLanguage-L5") for ref in ROUND_ONE_FINDINGS
+            ]))
+            code = self.gate_loop_worker(job, lambda _: report)
+            if job.step == "gatefix":
+                checks = list(job.folder.glob("gate/*/report.md"))
+                self.assertEqual(len(checks), 2)
+                for path in checks:
+                    check = path.read_text()
+                    self.assertIn("Finding FormalLanguage-L5: BLOCKING\nCategory: wording\nDraft lines: 5\n", check)
+                    self.assertIn(f"Draft sentence: {claim}", check)
+                    self.assertEqual(check.count("Finding FormalLanguage-L5:"), 1)
+                from auto_gate import obligations
+                key = "r1/reader/FormalLanguage-L5"
+                repairs = obligations({"reader": {"open_findings": {key: "BLOCKING"}}},
+                                      {("r1", "reader"): checks[0].read_text()})
+                self.assertEqual(repairs[key]["old"], claim)
+                job.outputs[-1][0].write_text(original.replace(claim, corrected))
+            return code
+
+        with patch.object(pipeline, "run_codex", side_effect=worker):
+            with self.assertRaisesRegex(pipeline.PipelineError, "Gate has unresolved formal language findings"):
+                runner.run(["gate"], continue_on_gate_fail=True)
+            runner.run([*steps, "credits"], continue_on_gate_fail=True)
+        self.assertEqual(runner.gate_status()["round"], 2)
+        self.assertEqual(runner.gate_status()["status"], "passed")
+        final = (cfg.folder("credits") / "assembled.md").read_text()
+        self.assertIn(corrected, final)
+        self.assertNotIn(claim, final)
+
+    def test_credits_rejects_formal_language_added_after_gate(self):
+        draft = self.config.folder("citefinal") / "assembled-v14.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("## Checking\n\nLean checked the theorem.\n")
+        writer = self.config.folder("writer") / "assembled.md"
+        writer.parent.mkdir(parents=True)
+        writer.write_text(draft.read_text())
+        with self.assertRaisesRegex(pipeline.PipelineError, r"credits: .*line 3.*Lean"):
+            pipeline.Pipeline(self.config).run(["credits"])
+        self.assertFalse((self.config.folder("credits") / "assembled.md").exists())
 
     def test_run_file_citation_lint_handles_step_artifacts_and_links(self):
         text = ("See `drafts/concordance.md:8`, pdflatex.log, [the check](gate-r2/sol/report.md).\n"
@@ -1656,7 +2430,7 @@ url = "https://example.org/other"
                          "Draft 13\n<!-- Fixed in round 1 -->\nCitations checked\n")
         self.assertFalse(cfg.folder("gatefix-r2").exists())
         costs = json.loads((cfg.work / "example-costs.json").read_text())
-        self.assertEqual(costs["gate"]["status"], "passed")
+        self.assertEqual(costs["gate"]["status"], "editorial-incomplete")
         self.assertEqual({job["step"]: (job["verdict"], job["findings"])
                           for job in costs["jobs"] if "verdict" in job}, {
             "gate-r1/example-deep": ("PASS", []),
@@ -1669,6 +2443,154 @@ url = "https://example.org/other"
                       "example-standard: PASS WITH FIXES [BLOCKING])", log)
         self.assertIn("gate-r2: Gate verdict: PASS WITH FIXES (example-deep: PASS, "
                       "example-standard: PASS WITH FIXES [MINOR])", log)
+
+    def test_converging_gate_stops_on_an_oscillation(self):
+        cfg, steps = self.prepare_gate_loop(gate_convergence=True)
+        counts = (5, 4, 5, 4)
+        runner = pipeline.Pipeline(cfg)
+
+        def report(job):
+            count = counts[job.gate_round - 1]
+            findings = "".join(f"Finding G{n}: BLOCKING\nScope: CHANGED\nRepair item {n}.\n" for n in range(count))
+            return recheck_report("FAIL", resolved=job.gate_previous or (), findings=findings)
+
+        with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, report)):
+            with self.assertRaisesRegex(pipeline.RunPaused, "Convergence stopped"):
+                runner.run(steps[:-1])
+        self.assertEqual(runner.gate_status()["round"], 4)
+        self.assertIn("did not decrease", (cfg.work / "ISSUES.md").read_text())
+
+    def test_unformatted_math_error_survives_repeated_bad_gate_replies(self):
+        cfg, steps = self.prepare_gate_loop(gate_convergence=True)
+        runner = pipeline.Pipeline(cfg)
+        runner.run_dir = cfg.work
+        runner.continue_editorial = True
+
+        def report(_):
+            return "MATH-ERROR, Lemma 2 is false.\n"
+
+        with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, report)):
+            runner.run(steps[:-1])
+        status = runner.gate_status()
+        self.assertEqual(status["verdict"], "FAIL")
+        self.assertEqual(status["status"], "reader-incomplete")
+        for folder, _ in cfg.job_folders("gate", status["round"]):
+            self.assertIn("Lemma 2 is false", (folder / "report.md").read_text())
+
+    def test_unstructured_proof_failure_remains_open_alongside_a_layout_finding(self):
+        from operational_issues import record
+
+        cfg, steps = self.prepare_gate_loop(gate_convergence=True)
+        draft = cfg.folder("revise") / "assembled-v13.md"
+        draft.write_text("# The result\n\n" + "word " * 260 + "\n")
+        runner = pipeline.Pipeline(cfg)
+        runner.run_dir = cfg.work
+        runner.continue_editorial = True
+        record(cfg.work, "Prior repair", "Leave the earlier diagnosis in the log.")
+        record(cfg.work, "Earlier response", "Preserve this other issue too.")
+
+        def report(_):
+            return "FAIL\n\nThe proof is wrong.\n"
+
+        with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, report)):
+            with self.assertRaisesRegex(pipeline.PipelineError, "MATH-ERROR|Convergence stopped"):
+                runner.run(steps[:-1])
+        status = runner.gate_status()
+        self.assertEqual(status["verdict"], "FAIL")
+        self.assertNotEqual(status["status"], "passed")
+        for folder, _ in cfg.job_folders("gate", status["round"]):
+            self.assertIn("The proof is wrong.", (folder / "report.md").read_text())
+            self.assertIn("paragraph has", (folder / "report.md").read_text())
+        issues = (cfg.work / "ISSUES.md").read_text()
+        for row in (cfg.work / "editorial-issues.jsonl").read_text().splitlines():
+            self.assertIn(json.loads(row)["detail"], issues)
+
+    def test_gate_preserves_unreadable_replies_and_continues_drafting(self):
+        for n, prose in enumerate(("there is an error in Lemma 2; the induction is circular", "Lemma 2 is not true")):
+            with self.subTest(prose=prose):
+                cfg, steps = self.prepare_gate_loop(gate_convergence=True, target=f"unreadable-{n}",
+                                                    work_dir=str(self.base / f"unreadable-{n}"))
+                runner = pipeline.Pipeline(cfg)
+                runner.run_dir, runner.continue_editorial = cfg.work, True
+                with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, lambda _: prose)):
+                    runner.run(steps, force=set(steps))
+                status = runner.gate_status()
+                self.assertEqual(status["status"], "reader-incomplete")
+                self.assertEqual(set(pipeline.gate_open_findings(status["panel"]).values()), {"UNCLASSIFIED"})
+                issues = (cfg.work / "ISSUES.md").read_text()
+                self.assertIn("reader reply unreadable; gate not passed", issues)
+                self.assertIn(prose, issues)
+                self.assertIn("Citations checked", (cfg.folder("citefinal") / "assembled-v14.md").read_text())
+
+    def test_gate_keeps_unlisted_fail_prose_separate_from_editorial_finding(self):
+        for n, prose in enumerate(("the bound is false without compactness", "a serious error, circular")):
+            with self.subTest(prose=prose):
+                cfg, steps = self.prepare_gate_loop(gate_convergence=True, target=f"failed-{n}",
+                                                    work_dir=str(self.base / f"failed-{n}"))
+                runner = pipeline.Pipeline(cfg)
+                runner.run_dir, runner.continue_editorial = cfg.work, True
+                findings = f"Finding G1: BLOCKING\nCategory: layout\nSplit the opening paragraph.\n\n{prose}\n"
+
+                def report(job):
+                    return recheck_report("FAIL", resolved=job.gate_previous or (), findings=findings)
+
+                with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, report)):
+                    with self.assertRaisesRegex(pipeline.RunPaused, "Convergence stopped"):
+                        runner.run(steps, force=set(steps))
+                status = runner.gate_status()
+                self.assertEqual(status["required_counts"], [4, 4, 4])
+                panel = status["panel"]
+                for assessment in panel.values():
+                    self.assertEqual({key.rsplit('/', 1)[-1]: value for key, value in assessment["open_findings"].items()},
+                                     {"G1": "BLOCKING", "ReaderObjection": "UNCLASSIFIED"})
+                self.assertTrue(all(key.endswith("/G1") for key in pipeline.editorial_gate_findings(panel)))
+
+    def test_gate_pass_with_prose_about_a_closed_gap(self):
+        cfg, steps = self.prepare_gate_loop(gate_convergence=True)
+        runner = pipeline.Pipeline(cfg)
+        runner.run_dir, runner.continue_editorial = cfg.work, True
+        report = "PASS\n\nThe gap flagged earlier is now closed.\n"
+        with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, lambda _: report)):
+            runner.run(steps)
+        self.assertEqual(runner.gate_status()["status"], "passed")
+
+    def test_converging_gate_applies_exact_replacement_and_rechecks_it(self):
+        cfg, steps = self.prepare_gate_loop(gate_convergence=True)
+        runner = pipeline.Pipeline(cfg)
+
+        def report(job):
+            if job.gate_round == 1:
+                return ("FAIL\nFinding G1: BLOCKING\nDraft sentence: Draft 13\n"
+                        "Replacement sentence: The bound holds.\n")
+            assert (job.folder / job.inputs[-1][1]).read_text() == "The bound holds.\n"
+            return recheck_report("PASS", resolved=job.gate_previous or ())
+
+        with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, report)):
+            runner.run(steps[:-1])
+        self.assertEqual(runner.gate_status()["status"], "passed")
+        self.assertEqual(runner.fixed_assembly(runner.gate_status()).read_text(), "The bound holds.\n")
+        self.assertNotIn("gatefix-r1", self.calls)
+
+    def test_gate_rechecks_an_exact_replacement_at_the_convergence_stop(self):
+        cfg, steps = self.prepare_gate_loop(gate_convergence=True)
+        runner = pipeline.Pipeline(cfg)
+
+        def report(job):
+            findings = "Finding G1: BLOCKING\nScope: CHANGED\nThe claim needs a correction.\n"
+            if job.gate_round == 3:
+                findings += "Draft sentence: Draft 13\nReplacement sentence: The corrected bound holds.\n"
+            if job.gate_round == 4:
+                draft = (job.folder / job.inputs[-1][1]).read_text()
+                self.assertIn("The corrected bound holds.", draft)
+                self.assertNotIn("Draft 13", draft)
+                return recheck_report("PASS", resolved=job.gate_previous or ())
+            return recheck_report("FAIL", resolved=job.gate_previous or (), findings=findings)
+
+        with patch.object(pipeline, "run_codex", side_effect=lambda *a: self.gate_loop_worker(*a, report)):
+            runner.run(steps[:-1])
+        self.assertEqual(runner.gate_status()["round"], 4)
+        self.assertEqual(runner.gate_status()["status"], "passed")
+        self.assertNotIn("gatefix-r3", self.calls)
 
     def test_gate_stages_fresh_verification_facts_and_replaces_stale_file(self):
         cfg, steps = self.prepare_gate_loop()
@@ -2311,9 +3233,10 @@ url = "https://example.org/other"
 
     def test_contract_card_preambles_match_every_step_and_preserve_upstream_aims(self):
         text = (pipeline.HERE / "ALGORITHM.md").read_text()
-        cards = parse_cards(text)
-        off = pipeline.Pipeline(self.config)
-        on = pipeline.Pipeline(pipeline.Config(self.data | {"contract_cards": True}, self.base))
+        data = self.data | {"steps": list(pipeline.ORDER)}
+        off = pipeline.Pipeline(pipeline.Config(data, self.base))
+        on = pipeline.Pipeline(pipeline.Config(data | {"contract_cards": True}, self.base))
+        cards = parse_cards(pipeline.select_dagger_policy(text, on.config.layout_limits))
         for step in pipeline.ORDER:
             if step == "credits":
                 continue
@@ -2542,7 +3465,7 @@ url = "https://example.org/other"
             if job.step == "citefinal-recheck":
                 self.assertEqual({p.name for p in job.folder.iterdir()}, {
                     ".incomplete", "TASK.md", "step-manifest.json", "units4.json",
-                    "citefinal-recheck.diff", "citations-final.md", "codex.log",
+                    "citefinal-recheck.diff", "citations-final.md", "codex.log", "previous",
                 })
                 self.assertEqual((job.folder / "units4.json").read_text(), units)
                 self.assertEqual((job.folder / "citations-final.md").read_text(), ledger)
@@ -2571,9 +3494,12 @@ url = "https://example.org/other"
         self.assertEqual((grade_folder / "report.md").read_text(), "Final report\n")
         self.assertEqual((grade_folder / assembly.name).read_bytes(), assembly.read_bytes())
         manifest = json.loads((folder / "step-manifest.json").read_text())
-        self.assertEqual(manifest["outputs"], {
-            path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in (assembly, reverts)
-        })
+        artifacts = [assembly, reverts, folder / "concordance.md"]
+        if report.startswith("FAIL"):
+            artifacts.append(folder / "citations-final.md")
+            self.assertEqual(pipeline.effective_citation_ledger(cfg), artifacts[-1])
+        self.assertEqual(manifest["outputs"], {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                               for path in artifacts})
         log = reverts.read_text()
         if report.startswith("FAIL"):
             previous = json.loads(grade_manifest.read_text())
@@ -2734,7 +3660,7 @@ url = "https://example.org/other"
         cases = (
             ("scope.json", "{", "invalid JSON"),
             ("scope.md", " \n", "empty preservation report"),
-            ("assembled-v8.md", " \n", "empty assembly"),
+            (pipeline.EDITS, " \n", "invalid assembly-edits"),
         )
         for name, contents, error in cases:
             with self.subTest(error=error):
@@ -2748,7 +3674,7 @@ url = "https://example.org/other"
                     runner.run(["scope"])
         with patch.object(pipeline, "run_codex", side_effect=self.fake_runner):
             runner.run(["scope"])
-        self.assertEqual((cfg.folder("scope") / "assembled-v8.md").read_text(), "Original exposition.\n")
+        self.assertTrue((cfg.folder("scope") / "assembled-v8.md").read_text().startswith("Original exposition.\n"))
 
     def test_preservation_warns_on_missing_empty_or_unknown_units(self):
         cfg = self.config
@@ -2776,34 +3702,246 @@ url = "https://example.org/other"
                 self.assertEqual(record["execution"]["status"], "ok")
                 self.assertTrue(any(message in item for item in record["execution"]["warnings"]))
 
-    def test_preservation_line_loss_and_reordering_are_logged_warnings(self):
-        cfg = self.config
-        writer = cfg.folder("writer")
+    def test_drafting_edits_apply_without_model_commands_or_full_output(self):
+        writer = self.config.folder("writer")
         writer.mkdir(parents=True)
-        (writer / "assembled.md").write_text("First line.\nSecond line.\nThird line.\n")
+        source = writer / "assembled.md"
+        original = "First line.\n\nClassical fact, 1979.\n\nFirst line.\n"
+        source.write_text(original)
+        runner = pipeline.Pipeline(self.config)
+        for step in sorted(pipeline.PRESERVATION_STEPS):
+            with self.subTest(step=step):
+                def worker(job, *_):
+                    code = self.fake_runner(job)
+                    self.assertFalse(job.outputs[-1][0].exists())
+                    if step in {"chase", "v7"}:
+                        path = job.folder / pipeline.EDITS
+                        edits = json.loads(path.read_text())
+                        edits.append({"line": 3, "old": "Classical fact, 1979.", "new": "Classical fact, 1980."})
+                        path.write_text(json.dumps(edits))
+                    job.log.write_text(json.dumps({"type": "result", "subtype": "success", "result": "Done"}))
+                    return code
+
+                with patch.object(pipeline, "run_claude", side_effect=worker):
+                    job = self.run_preservation_job(runner, step, source, claude=True)
+                after = job.outputs[-1][0].read_text()
+                self.assertEqual(after.count("First line."), 2)
+                self.assertIn("Classical fact, 1980." if step in {"v7", "chase"} else "Classical fact, 1979.", after)
+                if step != "chase":
+                    self.assertIn("Test ", after)
+                self.assertEqual(source.read_text(), original)
+
+    def test_drafting_upgrade_recovers_legacy_supply_only_for_matching_inputs(self):
+        cfg = self.config
+        runner = PortablePipeline(cfg, {"source_root": str(cfg.archive)}, self.base)
+        scope = cfg.folder("scope")
+        scope.mkdir(parents=True)
+        source = scope / "assembled-v8.md"
+        before = ("## Overview\n\n### Scope: what this theorem does not do\n\nScope.\n\n"
+                  "**Role in the whole proof.** The route passes here.\n\n## Proof\n")
+        source.write_text(before)
+        for name in ("scope.md", "scope.json", "scope-levels.json"):
+            (scope / name).write_text("Original staged input")
+        job = runner.job("supply", cfg.folder("supply"), legacy_drafting=True)
+        runner.stage(job, {})
+        record = runner.fingerprint(job, staged=True)
+        record["execution"] = {"status": "failed", "exit": 0, "tokens": {"output_tokens": 2}}
+        job.manifest.write_text(json.dumps(record))
+        job.marker.touch()
+        paragraph = "**Where the hypothesis comes from.** A supplier establishes it."
+        (job.folder / "supply.md").write_text(paragraph + "\n\n| Suppliers |\n")
+        (job.folder / "supply.json").write_text(json.dumps(SUPPLY_JSON))
+        (job.folder / "levels.json").write_text(json.dumps(LEVELS_JSON))
+        current = runner.job("supply", job.folder)
+        with patch.object(runner, "dispatch", side_effect=AssertionError("unexpected dispatch")):
+            (scope / "scope.md").write_text("Changed staged input")
+            runner.upgrade_draft_jobs(["supply"], set(), {})
+            self.assertTrue(job.marker.exists())
+            self.assertFalse(current.outputs[-1][0].exists())
+            (scope / "scope.md").write_text("Original staged input")
+            runner.upgrade_draft_jobs(["supply"], set(), {})
+        self.assertFalse(job.marker.exists())
+        self.assertEqual(current.outputs[-1][0].read_text(),
+                         before.replace("\n## Proof", f"\n{paragraph}\n\n## Proof"))
+        self.assertTrue(runner.skipped(current, set()))
+        migrated = json.loads(job.manifest.read_text())
+        self.assertEqual(migrated["task_sha256"], record["task_sha256"])
+        self.assertEqual(migrated["execution"]["tokens"], record["execution"]["tokens"])
+
+    def test_v7_accepts_the_saved_digest_envelope(self):
+        writer = self.config.folder("writer")
+        writer.mkdir(parents=True)
+        source = writer / "assembled.md"
+        source.write_text("Overview.\n")
+        runner = pipeline.Pipeline(self.config)
+
+        def worker(job):
+            code = self.fake_runner(job)
+            (job.folder / "digest-v7.json").write_text(json.dumps({"ideas": [{"lean": ["Demo.root"]}]}))
+            return code
+
+        with patch.object(pipeline, "run_codex", side_effect=worker):
+            job = self.run_preservation_job(runner, "v7", source)
+        self.assertNotIn("warnings", json.loads(job.manifest.read_text())["execution"])
+
+    def test_scope_accepts_blank_line_before_the_inserted_paragraphs(self):
+        writer = self.config.folder("writer")
+        writer.mkdir(parents=True)
+        source = writer / "assembled.md"
+        overview = "**The idea in brief.** The argument starts with a split."
+        old_role = "**Role in the whole proof.** The trace stops here."
+        scope = "**Scope: what this theorem does not do.** It gives no explicit choice."
+        role = "**Role in the whole proof.** Each case ends at the theorem."
+        source.write_text(f"{overview}\n\n{old_role}\n\n## Proof\n")
+        runner = pipeline.Pipeline(self.config)
+
+        def worker(job):
+            code = self.fake_runner(job)
+            (job.folder / pipeline.EDITS).write_text(json.dumps([
+                {"line": 1, "after": overview, "insert": f"\n{scope}\n\n{role}"},
+                {"line": 3, "old": old_role, "new": ""},
+            ]))
+            return code
+
+        with patch.object(pipeline, "run_codex", side_effect=worker):
+            job = self.run_preservation_job(runner, "scope", source)
+        self.assertEqual(job.outputs[-1][0].read_text(), f"{overview}\n\n{scope}\n\n{role}\n\n\n## Proof\n")
+
+    def test_operational_stop_examples_finish_with_an_issue(self):
+        from review_revision import ValidationFailure
+
+        cfg = self.config
         runner = pipeline.Pipeline(cfg)
+        runner.run_dir = cfg.work
+        runner.continue_editorial = True
+        source = cfg.folder("writer") / "assembled.md"
+        source.parent.mkdir(parents=True)
+        source.write_text("An opening.\n\n## Proof\n")
+        scope = "**Scope: what this theorem does not do.** It gives no explicit choice."
+        modes = {
+            "Insertion whitespace": json.dumps([{"line": 1, "after": "An opening.", "insert": "\n" + scope}]),
+            "Read-only staged copy": json.dumps([{"line": 1, "after": "An opening.", "insert": scope}]),
+            "Unusable model reply": 'stray {"edit":0} text before ```json\n[]\n```',
+        }
+        issues = cfg.work / "ISSUES.md"
+        table = (pipeline.HERE.parent.parent / "docs/STOPS.md").read_text()
+        for trigger, reply in modes.items():
+            with self.subTest(trigger=trigger):
+                self.assertIn(trigger, table)
+                calls = []
+                if trigger == "Read-only staged copy":
+                    (job.folder / job.inputs[-1][1]).chmod(0o444)
 
-        variants = {"removed": "Second line.\nThird line.\n",
-                    "reordered": "Second line.\nThird line.\nFirst line.\n"}
-        for step in ("scope", "supply", "skeleton"):
-            for change, edited in variants.items():
-                with self.subTest(step=step, change=change):
-                    def worker(job):
-                        code = self.fake_runner(job)
-                        job.outputs[-1][0].write_text(edited)
-                        return code
+                def worker(job):
+                    calls.append(job.retry)
+                    code = self.fake_runner(job)
+                    (job.folder / pipeline.EDITS).write_text(reply)
+                    return code
 
-                    with patch.object(pipeline, "run_codex", side_effect=worker):
-                        job = self.run_preservation_job(runner, step, writer / "assembled.md")
-                    record = json.loads(job.manifest.read_text())
-                    self.assertEqual(record["execution"]["status"], "ok")
-                    message = "assembly preservation: removed or reordered line 'First line.'"
-                    self.assertIn(message, record["execution"]["warnings"])
-                    log = (cfg.work / "example-pipeline-log.md").read_text()
-                    self.assertRegex(log.splitlines()[-1], rf"{step} .*? \| ok .*?WARNING: {re.escape(message)}")
+                with patch.object(pipeline, "run_codex", side_effect=worker):
+                    job = self.run_preservation_job(runner, "scope", source)
+                expected = source.read_text() if trigger == "Unusable model reply" else f"An opening.\n\n{scope}\n\n## Proof\n"
+                self.assertEqual(job.outputs[-1][0].read_text(), expected)
+                self.assertIn(trigger, issues.read_text())
+                self.assertEqual(calls, [False, True] if trigger == "Unusable model reply" else [False])
 
-    def run_preservation_job(self, runner, step, assembly):
+        long = ("Twelve words fit easily in this sentence about the stated assumptions and conclusion. " * 20).strip()
+        source.write_text("# Example\n\n" + long + "\n")
+        with (patch("draft_layout_repair.review_attempts", return_value=SimpleNamespace()),
+              patch("draft_layout_repair.editorial", side_effect=ValidationFailure("Two unreadable JSON replies"))):
+            runner.run_credits(source)
+        self.assertIn(long, (cfg.folder("credits") / "assembled.md").read_text())
+        self.assertIn("paragraph has 260 words (limit 200)", issues.read_text())
+
+    def test_credits_uses_the_editorial_repair_for_a_long_paragraph(self):
+        cfg = self.config
+        runner = pipeline.Pipeline(cfg)
+        runner.run_dir = cfg.work
+        runner.continue_editorial = True
+        source = cfg.folder("writer") / "assembled.md"
+        source.parent.mkdir(parents=True)
+        sentence = "Twelve words fit easily in this sentence about the assumptions and conclusion."
+        long = " ".join([sentence] * 20)
+        source.write_text("# Example\n\n" + long + "\n")
+        split = "\n\n".join([" ".join([sentence] * 10)] * 2)
+        with (patch("draft_layout_repair.review_attempts", return_value=SimpleNamespace()),
+              patch("draft_layout_repair.editorial", return_value=[{"line": 3, "paragraph": split}])):
+            runner.run_credits(source)
+        self.assertIn(split, (cfg.folder("credits") / "assembled.md").read_text())
+        self.assertIn(long, source.read_text())
+
+    def test_unusable_citefinal_table_retains_the_draft_and_unchecked_urls(self):
+        cfg = self.config
+        runner = pipeline.Pipeline(cfg)
+        runner.run_dir = cfg.work
+        runner.continue_editorial = True
+        source = cfg.folder("writer") / "assembled.md"
+        source.parent.mkdir(parents=True)
+        draft = "# Example\n\nThe claim uses https://example.org/paper.\n"
+        source.write_text(draft)
+        attempts = []
+
+        def worker(job):
+            attempts.append(job.retry)
+            result = self.fake_runner(job)
+            (job.folder / "citations-final.md").write_text("This reply has no citation table.")
+            job.outputs[-1][0].write_text("# An unrelated proof\n")
+            return result
+
+        with patch.object(pipeline, "run_codex", side_effect=worker):
+            job = self.run_preservation_job(runner, "citefinal", source)
+        self.assertEqual(attempts, [False, True])
+        self.assertIn("missing final citation table", (cfg.work / "ISSUES.md").read_text())
+        self.assertEqual(job.outputs[-1][0].read_text(), draft)
+        self.assertIn("Remaining unconfirmed | https://example.org/paper",
+                      (job.folder / "citations-final.md").read_text())
+
+    def test_scope_insertion_needs_no_role_paragraph(self):
+        writer = self.config.folder("writer")
+        writer.mkdir(parents=True)
+        source = writer / "assembled.md"
+        opening = "The estimate controls the whole sum."
+        scope = "**Scope: what this theorem does not do.** It gives no explicit choice."
+        source.write_text(f"{opening}\n\n## Proof\n")
+        runner = pipeline.Pipeline(self.config)
+
+        def worker(job):
+            code = self.fake_runner(job)
+            (job.folder / pipeline.EDITS).write_text(json.dumps([
+                {"line": 1, "after": opening, "insert": scope},
+            ]))
+            return code
+
+        with patch.object(pipeline, "run_codex", side_effect=worker):
+            job = self.run_preservation_job(runner, "scope", source)
+        self.assertEqual(job.outputs[-1][0].read_text(), f"{opening}\n\n{scope}\n\n## Proof\n")
+
+    def test_drafting_edits_reject_imprecise_anchor(self):
+        writer = self.config.folder("writer")
+        writer.mkdir(parents=True)
+        source = writer / "assembled.md"
+        source.write_text("Original exposition.\n")
+        runner = pipeline.Pipeline(self.config)
+
+        def worker(job):
+            code = self.fake_runner(job)
+            (job.folder / pipeline.EDITS).write_text(json.dumps([
+                {"line": 1, "after": "Different text", "insert": "Scope paragraph."}
+            ]))
+            return code
+
+        with (patch.object(pipeline, "run_codex", side_effect=worker),
+              self.assertRaisesRegex(pipeline.PipelineError, "scope has the wrong number of insertions")):
+            self.run_preservation_job(runner, "scope", source)
+        self.assertFalse((self.config.folder("scope") / "assembled-v8.md").exists())
+        decisions = [json.loads(line) for line in (self.config.work / "validation-decisions.jsonl").read_text().splitlines()]
+        self.assertEqual([(row["severity"], row["unit"], row["calls"]) for row in decisions], [("item", "edit 1", 0)])
+        self.assertIn("anchor does not match", decisions[0]["reason"])
+
+    def run_preservation_job(self, runner, step, assembly, *, claude=False):
         job, = runner.jobs(step, assembly=assembly)
+        if claude:
+            job = replace(job, engine=replace(job.engine, backend="claude", refuse_api_key=False))
         for source, _ in job.inputs:
             if not source.exists():
                 source.parent.mkdir(parents=True, exist_ok=True)
@@ -3228,7 +4366,7 @@ url = "https://example.org/other"
             "theorem provides : LiteratureBoundHypothesis := ⟨trivial⟩\n"
             "theorem finish : True := by\n  exact middle provides\nend Demo\n"
         )
-        paragraph = "Under the published hypotheses, the chain reaches `Demo.finish`.\n"
+        paragraph = "The bound package supplies the input to the next step.\n"
 
         def worker(job):
             report = ("FAIL\nFinding G1: BLOCKING\nCorrect the route description.\n" if job.gate_round == 1
@@ -3247,24 +4385,19 @@ url = "https://example.org/other"
                         }],
                     })
                 job.outputs[-1][0].write_text(
-                    "Draft 13\n\n## Context\n\n**Role in the whole proof.** " + paragraph
+                    "Draft 13\n\n## Context\n\n" + paragraph
                 )
             return code
 
         with patch.object(pipeline, "run_codex", side_effect=worker):
             runner = pipeline.Pipeline(cfg)
-            with self.assertRaisesRegex(pipeline.PipelineError, "must say the archive discharges all"):
-                runner.run(steps)
+            runner.run(steps)
             route = json.loads((cfg.folder("route") / "route.json").read_text())
             self.assertEqual(route["main_signature"], "Demo.finish : True")
             self.assertEqual([(entry["status"], entry["discharge"], entry["use_evidence"])
                               for entry in route["hypothesis_inputs"]], [
                 ("discharged", "discharged at Demo.provides Proof.lean:7", "Proof.lean:9"),
             ])
-            paragraph = ("The archive discharges all route inputs using the bound package "
-                         "(`Demo.provides`, Proof.lean:7) and reaches `Demo.finish`. "
-                         "The pipeline did not run a chain axiom check.\n")
-            runner.run(steps)
             proof.write_text(proof.read_text().replace("exact middle provides", "exact middle ⟨trivial⟩"))
             route = pipeline.build_route(cfg.archive, "Demo.root", "Demo.finish", timeout=10)
             self.assertEqual([(entry["discharge"], entry["use_evidence"])
@@ -3278,23 +4411,65 @@ url = "https://example.org/other"
 
             proof.write_text(proof.read_text().replace("finish : True", "finish : LiteratureBoundHypothesis → True")
                              .replace("exact middle (by exact ⟨trivial⟩)", "exact fun h => middle h"))
-            with self.assertRaisesRegex(pipeline.PipelineError, "must use conditional wording"):
-                runner.run(steps)
+            paragraph = "Assuming the bound package, the chain reaches the main theorem.\n"
+            runner.run(steps)
             route = json.loads((cfg.folder("route") / "route.json").read_text())
             self.assertEqual(route["main_signature"], "Demo.finish : LiteratureBoundHypothesis → True")
             self.assertEqual([entry["discharge"] for entry in route["hypothesis_inputs"]],
                              ["not discharged (assumption of Demo.finish)"])
-            paragraph = "Assuming the bound package, the chain reaches `Demo.finish`.\n"
-            runner.run(steps)
             proof.write_text(proof.read_text().replace("exact root", "exact trivial"))
-            paragraph = "The archive's route begins with the root.\n"
-            with self.assertRaisesRegex(pipeline.PipelineError, "where the trace stops"):
-                runner.run(steps)
-            paragraph = "The trace stops at the root.\n"
+            paragraph = "The argument establishes the intermediate bound.\n"
             runner.run(steps)
         fixed = (cfg.folder("gatefix-r1") / "assembled-v14.md").read_text()
-        self.assertIn("The trace stops at the root.", fixed)
+        self.assertIn("The argument establishes the intermediate bound.", fixed)
         self.assertEqual(runner.gate_status()["status"], "passed")
+
+    def test_gate_repairs_unsupported_route_claims(self):
+        cases = (
+            ({"status": "timed_out"}, "The chain reaches the main theorem.",
+             "The chain establishes the intermediate bound."),
+            ({"status": "found", "hypothesis_inputs": [{"status": "assumed"}]},
+             "The proof discharges all assumptions of the main theorem.",
+             "The proof uses the main theorem's assumptions."),
+        )
+        for number, (route, claim, correction) in enumerate(cases):
+            with self.subTest(route=route):
+                cfg, steps = self.prepare_gate_loop(target=f"route-claims-{number}")
+                draft = "Draft 13\n\n## Implications\n\n" + claim + "\n"
+                (cfg.folder("revise") / "assembled-v13.md").write_text(draft)
+
+                def worker(job):
+                    report = ("PASS\n" if job.gate_round == 1 else
+                              recheck_report(resolved=[r.replace("/G1", "/RouteEvidence5")
+                                                       for r in ROUND_ONE_FINDINGS]))
+                    code = self.gate_loop_worker(job, lambda _: report)
+                    if job.step == "gatefix":
+                        checks = [path.read_text() for path in job.folder.glob("gate/*/report.md")]
+                        self.assertEqual(len(checks), 2)
+                        for check in checks:
+                            self.assertIn("Finding RouteEvidence5: BLOCKING", check)
+                            self.assertIn("Draft lines: 5", check)
+                            self.assertIn(f"Draft sentence: {claim}", check)
+                        from auto_gate import obligations
+                        key = "r1/reader/RouteEvidence5"
+                        items = obligations({"reader": {"open_findings": {key: "BLOCKING"}}},
+                                            {("r1", "reader"): checks[0]})
+                        self.assertEqual(items[key]["old"], claim)
+                        job.outputs[-1][0].write_text(draft.replace(claim, correction))
+                    return code
+
+                runner = pipeline.Pipeline(cfg)
+                def saved_route(*args, checkpoint, **kwargs):
+                    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                    checkpoint.write_text(json.dumps(route))
+                    return route
+
+                with patch.object(pipeline, "build_route", side_effect=saved_route), \
+                     patch.object(pipeline, "run_codex", side_effect=worker):
+                    runner.run(steps, continue_on_gate_fail=True)
+                self.assertEqual(runner.gate_status()["round"], 2)
+                self.assertEqual(runner.gate_status()["status"], "passed")
+                self.assertIn(correction, (cfg.folder("gatefix-r1") / "assembled-v14.md").read_text())
 
     def test_route_graph_reads_once_and_is_shared_across_targets(self):
         cfg = pipeline.Config(self.data | {"main_theorem": "Demo.finish"}, self.base)
@@ -3649,7 +4824,7 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
         self.assertEqual(json.loads((cfg.folder("scope") / "route.json").read_text()), {
             "root": "Demo.root", "main_theorem": "Demo.finish", "status": "timed_out", "chain": [], "links": [],
         })
-        self.assertEqual((cfg.folder("scope") / "assembled-v8.md").read_text(), "Original exposition\n")
+        self.assertTrue((cfg.folder("scope") / "assembled-v8.md").read_text().startswith("Original exposition\n"))
 
     def test_route_cannot_follow_a_symlink_into_the_answer_key(self):
         cfg = pipeline.Config(self.data | {"main_theorem": "finish"}, self.base)
@@ -3976,9 +5151,9 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
             self.assertEqual(command[:4], ["claude", "-p", "--model", model])
             self.assertEqual(cwd, cfg.folder(step) / f"claude:{model}")
             self.assertEqual(brief, (cwd / "TASK.md").read_text())
-            self.assertEqual(command[command.index("--tools") + 1], "Read,Grep,Glob,Bash")
+            self.assertEqual(command[command.index("--tools") + 1], "Read,Grep,Glob")
             self.assertEqual(command[command.index("--allowedTools") + 1],
-                             "Read,Grep,Glob,Bash(rg *),Bash(jq *),Bash(sed *),Bash(cat *)")
+                             "Read,Grep,Glob")
             settings = json.loads(command[command.index("--settings") + 1])
             self.assertIs(settings["sandbox"]["failIfUnavailable"], True)
             self.assertIs(settings["sandbox"]["allowUnsandboxedCommands"], False)
@@ -4114,7 +5289,7 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
             self.assertIn(f"## {heading}\n", posting)
         self.assertIn("### AI disclosures\n", posting)
         self.assertEqual((paper / "notice.tex").read_text(),
-                         notice + " The pipeline did not rebuild the root or run a root axiom check."
+                         notice + " See Sources and checking for the scope of proof checking."
                          "\n\nThe recorded model families were OpenAI models via Codex."
                          "\n\nSome job manifests were missing or unreadable. The model list reflects the available records.")
         self.assertIn("WARNING: notice_text is missing {{model_families}}", self.console.getvalue())
@@ -4202,13 +5377,16 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
                 self.assertRegex(briefs[step], r"excluding references")
         for step in ("gate", "gatefix", "gate-recheck"):
             with self.subTest(step=step):
-                for rule in ("literature-style input", "file:line", "main_signature", "Route axiom check"):
+                for rule in ("assumptions that remain", "route.json", "concordance",
+                             "what a proof assistant checked", "what the evidence leaves unchecked",
+                             "Omit the system’s name and the names of its axioms."):
                     self.assertIn(rule, briefs[step])
+                self.assertNotIn("Route axiom check", briefs[step])
         for rule in ("authors with first names or initials", "full title", "venue or publisher", "year",
                      "mark that pinpoint “unverified”", "Pinpoints unverified: N"):
             self.assertIn(rule, briefs["citefinal"])
         for rule in ("Check the notice against notice.tex and facts.md", "model families",
-                     "whether the root build and axiom check ran and succeeded",
+                     "Check the closing Sources and checking section against the proof-checking evidence",
                      "Check POSTING.md against the assembly, facts.md, and paper.tex"):
             self.assertIn(rule, briefs["papercheck"])
 
@@ -4238,7 +5416,8 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
                 self.assertIn("Classical antecedents must be named.", job.prompt)
                 self.assertIn("at the step", job.prompt)
         rules = (
-            ("cite its source where the available evidence supports it", "Never call anything new"),
+            ("cite their sources where the evidence supports it",
+             "Qualify any claim about priority to the scope of the sources checked"),
             ("along with any supported source citation", "Never present such a step as new"),
             ("cite its source where the saved citation check supports it",
              "Read citation-check.md if staged and match its evidence to the claim",
@@ -4286,7 +5465,7 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
             (build + axioms.replace("standard axioms only", "weird"), "unparseable"),
         )
         self.assertEqual(pipeline.lean_build_check_notice(build + axioms),
-                         "The pipeline completed a Lean build and axiom check of the root.")
+                         "The pipeline completed a formal proof build and axiom check of the root.")
         for facts, message in cases:
             with self.subTest(facts=facts), self.assertRaisesRegex(pipeline.PipelineError, message):
                 pipeline.lean_build_check_notice(facts)
@@ -4313,6 +5492,11 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
             self.assertEqual((check / "assembled.md").read_text(), "The bound is $x^2$.\n")
             self.assertEqual((check / "paper.tex").read_text(), (paper / "paper.tex").read_text())
             self.assertIn("Root build: not rebuilt by this pipeline.", (check / "facts.md").read_text())
+            route = check / "route.json"
+            self.assertTrue(route.is_file(), "papercheck needs the staged route evidence")
+            self.assertEqual(route.read_bytes(), (cfg.folder("route") / "route.json").read_bytes())
+            self.assertEqual(json.loads(route.read_bytes())["status"], "not_configured")
+            self.assertIn("Check any claimed connection to the main theorem against route.json", job.prompt)
             self.assertEqual((check / "pdflatex.log").read_text(), "Pass 1\nPass 2\nPass 3\n")
             self.assertEqual((check / "POSTING.md").read_text(),
                              (paper / "POSTING.md").read_text().removeprefix(
@@ -4324,7 +5508,8 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
 
         with (patch.object(pipeline, "run_codex", side_effect=worker),
               patch.object(subprocess, "run", side_effect=self.fake_pdflatex)):
-            runner.run(["papercheck", "paper"])
+            runner.run(["paper"])
+            runner.run(["papercheck"])
             runner.run(["papercheck"])
             self.assertEqual(self.calls, ["paper", "papercheck"])
             self.assertEqual((check / "report.md").read_text(), "PASS\n")
@@ -4404,7 +5589,7 @@ with patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, factory
                 with self.subTest(omitted=omitted):
                     def lossy_converter(content, reader, writer):
                         result = converter(content, reader, writer)
-                        return result.replace(omitted, "", 1) if content == draft and writer == "latex" else result
+                        return result.replace(omitted, "", 1) if content.startswith("# The bound\n") and writer == "latex" else result
 
                     with (patch.object(pipeline, "pandoc_markup", side_effect=lossy_converter),
                           self.assertRaisesRegex(pipeline.PipelineError, "assembly body conversion changed or lost")):
@@ -4496,10 +5681,10 @@ error_reports = "corrections@example.org"
             "This exposition was generated automatically and reviewed by AI models. No human checked it.\n\n"
             "Models configured for this run: example-deep, example-light, example-standard.\n\n"
             "## Scope and credits\n\n"
-            "- Lean proof found by: Proof Model\n"
-            "- Lean repository: [Repository](<https://example.org/lean>)\n"
-            "- Lean commit: abcdef\n"
-            "- Lean file: Proofs/Main.lean\n"
+            "- Formal proof found by: Proof Model\n"
+            "- Proof repository: [Repository](<https://example.org/lean>)\n"
+            "- Proof commit: abcdef\n"
+            "- Proof source file: Proofs/Main.lean\n"
             "- Benchmark or source: [Benchmark \\[edition 2\\]](<https://example.org/benchmark>)\n"
             "- Initiated by: Example Editor\n"
             "- Report errors: [Email corrections](<mailto:corrections@example.org>)\n"
@@ -4508,7 +5693,8 @@ error_reports = "corrections@example.org"
             "This text is an example of an automatic exposition method. "
             "It was written without reading the human accounts. "
             "Readers interested in the problem should read those accounts.\n\n"
-        ).encode() + source.read_bytes())
+        ).encode() + source.read_bytes().replace(
+            b"# Theorem\n\n", b"# Theorem\n\nProof Model proved the result.\n\n", 1))
         self.assertEqual(runner.assembly("grade"), checked)
         self.assertEqual(runner.assembly("grade-keys"), checked)
         self.assertEqual(runner.assembly("paper"), released)
@@ -4541,9 +5727,10 @@ error_reports = "corrections@example.org"
         self.assertNotIn("Scope and credits", released)
         warnings = (cfg.work / "example-pipeline-log.md").read_text()
         self.assertIn("credits: WARNING: [provenance] is missing; using the minimal notice", warnings)
-        for message in ("1 remaining [read: ...] markers", "2 remaining workflow phrases",
-                        "final draft is missing the Overview heading", "final draft is missing the Worked example heading"):
+        for message in ("1 remaining [read: ...] markers", "2 remaining workflow phrases"):
             self.assertIn(f"credits: WARNING: {message}", warnings)
+        self.assertNotIn("missing the Overview heading", warnings)
+        self.assertNotIn("missing the Worked example heading", warnings)
 
     def test_credits_warns_when_method_example_has_no_human_accounts(self):
         for provenance in ({"method_example": True}, {"method_example": True, "human_accounts": []}):
@@ -4589,17 +5776,23 @@ error_reports = "corrections@example.org"
                 expected = sample
                 if syntax == "code containing a math delimiter":
                     expected = "See `$res:123`, then use $x$."
-                result, log = pipeline.clean_exposition(prose)
+                result, side, log = pipeline.clean_exposition(prose)
                 self.assertTrue(result.startswith("Take the bound.\n\n" + expected + "\n"), result)
                 count = 2 if syntax == "code containing a math delimiter" else 1
                 self.assertIn(f"Moved Lean references: {count}\n", log)
                 self.assertEqual(pipeline.clean_exposition(result)[0], result)
 
     def test_cleanup_inserts_dagger_convention_outside_code(self):
+        from manuscript_layout import check
+
         code = "```text\nExample\n\n†\n```\n\n"
-        result, _ = pipeline.clean_exposition(code + "The bound holds (not formalised).\n")
-        self.assertEqual(result, code + "A dagger (†) marks a claim outside the Lean formalization.\n\n"
-                         "The bound holds†.\n")
+        source = "The bound holds (not formalised).\n"
+        result, _, _ = pipeline.clean_exposition(code + source)
+        self.assertEqual(result, code + "The bound holds†.\n\n## Sources and checking\n\n"
+                         "A dagger (†) marks a claim that has not been machine-checked.\n")
+        self.assertEqual(list(check(result)), [])
+        legacy = "A dagger (†) marks a claim outside the Lean formalization.\n\n"
+        self.assertEqual(pipeline.clean_exposition(legacy + source)[0], legacy + "The bound holds†.\n")
 
     def test_cleanup_preserves_latex_citation_variants(self):
         citations = (
@@ -4620,14 +5813,10 @@ error_reports = "corrections@example.org"
         )
         for citation in citations:
             with self.subTest(citation=citation):
-                cleaned, log = pipeline.clean_exposition(f"See {citation} (res:7) for details.\n")
-                self.assertEqual(
-                    cleaned,
-                    f"See {citation} for details.\n\n"
-                    "## Appendix: concordance\n\n"
-                    "| Draft line before cleanup | Lean location |\n| --- | --- |\n"
-                    "| Line 1 | `res:7` |\n",
-                )
+                cleaned, side, log = pipeline.clean_exposition(f"See {citation} (res:7) for details.\n")
+                self.assertEqual(cleaned, f"See {citation} for details.\n")
+                self.assertEqual(side, "| Draft line before cleanup | Source location |\n"
+                                       "| --- | --- |\n| Line 1 | `res:7` |\n")
                 self.assertIn("Moved Lean references: 1\n", log)
 
     def test_citefinal_moves_prose_markers_and_preserves_math_and_citations(self):
@@ -4647,6 +5836,10 @@ error_reports = "corrections@example.org"
             + "\n## Appendix: concordance\n\n| Claim | Lean |\n| --- | --- |\n| Bound | `res:1` |\n"
         )
         (writer / "assembled.md").write_text(draft)
+        (writer / "drafts").mkdir()
+        (writer / "drafts/concordance.md").write_text(
+            "| Claim | Lean |\n| --- | --- |\n| Bound | `res:1` |\n| Endpoint | `res:2` |\n"
+        )
         ledger = EMPTY_CITATION_LEDGER.replace(
             "| --- |\n\n", "| --- |\n| Bounds (not formalized) | Confirmed | https://example.org/source:61 | Good. |\n\n"
         ).replace("| Line |", "| Paper section |").replace("Confirmed: 0", "Confirmed: 1")
@@ -4667,14 +5860,17 @@ error_reports = "corrections@example.org"
         self.assertEqual(final.read_bytes(), first_pass)
         self.assertEqual(self.calls, ["citefinal"])
         cleaned = (
-            "# Theorem\n\nA dagger (†) marks a claim outside the Lean formalization.\n\n"
-            "This is the estimate†.\nThe endpoint follows.\n\n## Bounds†\n\n"
-            + untouched + "\n## Appendix: concordance\n\n| Claim | Lean |\n| --- | --- |\n| Bound | `res:1` |\n\n"
-            "| Draft line before cleanup | Lean location |\n| --- | --- |\n"
-            "| Line 3 | `res:12–15, source:24` |\n| Line 4 | `res:18–res:20` |\n"
+            "# Theorem\n\nThis is the estimate†.\nThe endpoint follows.\n\n## Bounds†\n\n"
+            + untouched + "\n## Sources and checking\n\nA dagger (†) marks a claim that has not been machine-checked.\n"
         )
         self.assertEqual((cfg.folder("citefinal") / "assembled-v1.md").read_text(), cleaned)
         self.assertEqual((cfg.folder("citefinal-recheck") / "assembled-v1.md").read_text(), cleaned)
+        for stage in ("citefinal", "citefinal-recheck"):
+            side = (cfg.folder(stage) / "concordance.md").read_text()
+            self.assertEqual(side.count("| Bound | `res:1` |"), 1)
+            self.assertIn("| Endpoint | `res:2` |", side)
+            self.assertIn("| Draft line before cleanup | Source location |", side)
+            self.assertIn("| Line 3 | `res:12–15, source:24` |\n| Line 4 | `res:18–res:20` |\n", side)
         self.assertEqual((cfg.folder("citefinal") / "residue-cleanup.md").read_text(),
                          "Moved Lean references: 4\nReplaced formalization tags: 2\n"
                          "- Line 3: res:12–15, source:24\n- Line 4: res:18–res:20\n")
@@ -4701,13 +5897,14 @@ error_reports = "corrections@example.org"
         with patch.object(pipeline, "run_codex", side_effect=worker):
             pipeline.Pipeline(cfg).run(["citefinal", "credits"])
         released = (cfg.folder("credits") / "assembled.md").read_text()
-        self.assertIn(r"Take a positive integer. See `res:123` and \cite{source:123}." +
-                      "\n\n## Appendix: concordance\n", released)
-        self.assertIn("| Line 1 | `res:19` |", released)
-        self.assertNotIn("res:20", released)
+        self.assertIn(r"Take a positive integer. See `res:123` and \cite{source:123}.", released)
+        self.assertNotIn("## Appendix: concordance", released)
+        side = (cfg.folder("credits") / "concordance.md").read_text()
+        self.assertIn("| Line 1 | `res:19` |", side)
+        self.assertNotIn("res:20", side)
         self.assertIn("- Line 1: res:19", (cfg.folder("citefinal-recheck") / "residue-cleanup.md").read_text())
 
-    def test_paper_keeps_generated_concordance_rows(self):
+    def test_paper_packages_concordance_separately(self):
         cfg = self.config
         writer = cfg.folder("writer")
         writer.mkdir(parents=True)
@@ -4719,7 +5916,177 @@ error_reports = "corrections@example.org"
             pipeline.Pipeline(cfg).run(["citefinal", "paper", "papercheck"])
         manuscript = (cfg.folder("paper") / "paper.tex").read_text()
         self.assertIn(r"the bound is one†.", manuscript)
-        self.assertIn(r"Line 3 & \texttt{res:12}", manuscript)
+        self.assertNotIn("concordance", manuscript.casefold())
+        side = cfg.folder("paper") / "concordance.md"
+        self.assertIn("| Line 3 | `res:12` |", side.read_text())
+        self.assertFalse((side.parent / "package" / side.name).exists())
+        self.assertNotIn("concordance.md", (side.parent / "package-files.md").read_text())
+        # A package from the earlier side-file implementation is rebuilt locally.
+        stale = side.parent / "package" / side.name
+        stale.write_bytes(side.read_bytes())
+        inventory = side.parent / "package-files.md"
+        inventory.write_text(inventory.read_text() + "- `concordance.md`\n")
+        with patch.object(pipeline, "run_codex", side_effect=AssertionError("No new model draft required")):
+            pipeline.Pipeline(cfg).run(["paper"])
+        self.assertFalse(stale.exists())
+        self.assertNotIn("concordance.md", inventory.read_text())
+
+    def test_clean_manuscript_cannot_cite_concordance(self):
+        draft = "See [the source concordance](concordance.md#L8) for the proof.\n"
+        finding, = pipeline.run_file_gate_findings(Path("assembled.md"), draft)
+        self.assertIn("BLOCKING", finding)
+        self.assertIn("concordance.md#L8", finding)
+        self.assertIn("Keep source names and locations only in concordance.md.", finding)
+
+    def test_extracts_only_whole_concordance_titles(self):
+        from manuscript_layout import check
+
+        proof = ("## Concordance of the two knots\n\nThis pipeline proves the knots bound an annulus.\n\n"
+                 "## 3. Concordance invariants\n\nThese nine words will exceed our tiny paragraph limit.\n")
+        for title in ("Concordance", "Appendix: Concordance", "Lean concordance",
+                      "Appendix A: Lean concordance", "4. Appendix B. Concordance"):
+            with self.subTest(title=title):
+                appendix = f"\n## {title}\n\n| Bound | `res:5` |\n"
+                manuscript, side, _ = pipeline.clean_exposition(proof + appendix)
+                self.assertEqual(manuscript, proof)
+                self.assertIn("| Bound | `res:5` |", side)
+                self.assertIn("1 remaining workflow phrases in the final draft", list(pipeline.exposition_warnings(manuscript)))
+                self.assertEqual([r.line for r in check(manuscript, {"paragraph_words": 5}) if r.check == "paragraph"],
+                                 [3, 7])
+        self.assertFalse(any(r.check == "paragraph" for r in check(
+            proof, {"paragraph_words": 5}, legacy_concordance=True)))
+        legacy, _, _ = pipeline.clean_exposition(proof.replace("This pipeline", "This pipeline (res:1)"), None)
+        self.assertIn("This pipeline (res:1)", legacy)
+
+    def test_concordance_stops_at_footnotes_and_bold_references(self):
+        for tail in ("[^note]: A note for the proof.\n    More detail.\n",
+                     "**References**\n\n- [Example] An article.\n"):
+            with self.subTest(tail=tail):
+                draft = "# Proof\n\nThe bound holds.\n\n## Concordance\n\n`res:4`\n\n" + tail
+                manuscript, side, _ = pipeline.clean_exposition(draft)
+                self.assertEqual(manuscript, "# Proof\n\nThe bound holds.\n\n" + tail)
+                self.assertEqual(side, "## Concordance\n\n`res:4`\n")
+
+    def test_writer_requires_concordance_or_appendix_and_warns_if_empty(self):
+        runner = pipeline.Pipeline(self.config)
+        for worker in ("missing", "empty", "appendix"):
+            with self.subTest(worker=worker):
+                job = runner.job("writer", self.config.folder("writer"), planning=True)
+                job = replace(job, inputs=(), generated=())
+                def provider(attempt):
+                    code = self.fake_runner(attempt)
+                    side = attempt.folder / "drafts/concordance.md"
+                    (side.parent / "trace.json").write_text("[]")
+                    if worker == "empty":
+                        side.write_bytes(b"")
+                    else:
+                        side.unlink()
+                    if worker == "appendix":
+                        pipeline.findAsm(attempt.folder).write_text("Proof.\n\n## Concordance\n\n`res:5`\n")
+                    return code
+                with patch.object(pipeline, "run_codex", side_effect=provider):
+                    if worker == "missing":
+                        with self.assertRaisesRegex(pipeline.PipelineError, "missing expected outputs: .*drafts/concordance.md"):
+                            runner.run_job(job, False)
+                    else:
+                        runner.run_job(job, False)
+                        side = job.folder / "drafts/concordance.md"
+                        if worker == "empty":
+                            self.assertIn("WARNING: writer concordance is empty", self.console.getvalue())
+                        else:
+                            self.assertIn("`res:5`", side.read_text())
+                            self.assertEqual(pipeline.findAsm(job.folder).read_text(), "Proof.\n")
+
+    def test_reviser_keeps_unlogged_concordance_entries_and_replaces_rows(self):
+        cfg = self.config
+        runner = pipeline.Pipeline(cfg)
+        writer = cfg.folder("writer")
+        writer.mkdir(parents=True)
+        (writer / "assembled.md").write_text("The estimate holds.\n")
+        table = "| Claim | Source |\n| --- | --- |\n"
+        before = ("# Sources\n\nA note.\n\n- Keep this bullet.\n- Retire this bullet.\n\n"
+                  + table + "| Bound | `res:5` |\n| Endpoint | `res:2` |\n| Obsolete | `res:9` |\n")
+        (writer / "concordance.md").write_text(before)
+        job = runner.job("revise", cfg.folder("revise"), planning=True)
+        job = replace(job, inputs=tuple((path, dest) for path, dest in job.inputs if path.parent == writer))
+
+        def provider(attempt):
+            code = self.fake_runner(attempt)
+            (attempt.folder / "concordance.md").write_text(
+                "# Sources\n\n" + table + "| Bound | `res:6` |\n| New | `res:10` |\n")
+            (attempt.folder / "revise-log.md").write_text(
+                "Removed concordance entry: | Obsolete | `res:9` |\n"
+                "Removed concordance entry: - Retire this bullet.\n")
+            return code
+
+        with patch.object(pipeline, "run_codex", side_effect=provider):
+            runner.run_job(job, False)
+        revised = (job.folder / "concordance.md").read_text()
+        self.assertIn("A note.", revised)
+        self.assertIn("- Keep this bullet.", revised)
+        self.assertIn("| Endpoint | `res:2` |", revised)
+        self.assertIn("| Bound | `res:6` |", revised)
+        self.assertIn("| New | `res:10` |", revised)
+        self.assertNotIn("| Bound | `res:5` |", revised)
+        self.assertNotIn("| Obsolete |", revised)
+        self.assertNotIn("Retire this bullet.", revised)
+        self.assertIn("WARNING: restored 3 unlogged concordance entries", self.console.getvalue())
+        log = (job.folder / "concordance-removed-rows.md").read_text()
+        self.assertIn("| Obsolete | `res:9` |", log)
+        self.assertIn("- Retire this bullet.", log)
+        self.assertNotIn("| Bound |", log)
+
+    def test_target_resumes_old_review_fingerprint_with_hand_placed_draft(self):
+        runner = pipeline.Pipeline(self.config)
+        writer = self.config.folder("writer")
+        writer.mkdir(parents=True)
+        (writer / "assembled.md").write_text("The estimate holds.\n")
+        self.config.planner.mkdir(parents=True)
+        (self.config.planner / "units4.json").write_text("{}")
+        with patch.object(pipeline, "run_codex", side_effect=self.fake_runner):
+            with patch.object(runner, "uses_side_concordance", return_value=False):
+                runner.run(["gate"])
+            folder, _ = self.config.job_folders("gate", 1)[0]
+            manifest = folder / "step-manifest.json"
+            saved = manifest.read_bytes()
+            runner.run(["gate"])
+        self.assertEqual(manifest.read_bytes(), saved)
+        self.assertEqual(len(self.calls), len(self.config.job_folders("gate", 1)))
+
+    def test_missing_or_empty_writer_concordance(self):
+        cfg = self.config
+        writer = cfg.folder("writer")
+        drafts = writer / "drafts"
+        drafts.mkdir(parents=True)
+        source = writer / "assembled.md"
+        source.write_text("The estimate holds.\n")
+        runner = pipeline.Pipeline(cfg)
+        for empty_file in (False, True):
+            with self.subTest(empty_file=empty_file):
+                if empty_file:
+                    (drafts / "concordance.md").write_bytes(b"")
+                runner.run_credits(source)
+                assert (cfg.folder("credits") / "concordance.md").read_bytes() == b""
+
+    def test_legacy_appended_concordance_keeps_manuscript_bytes_on_resume(self):
+        cfg = self.config
+        writer = cfg.folder("writer")
+        writer.mkdir(parents=True)
+        (writer / "assembled.md").write_text("The estimate holds (res:12).\n")
+        runner = pipeline.Pipeline(cfg)
+        with patch.object(pipeline, "run_codex", side_effect=self.fake_runner):
+            with patch.object(runner, "uses_side_concordance", return_value=False):
+                runner.run(["citefinal", "credits"])
+            draft = cfg.folder("credits") / "assembled.md"
+            original = draft.read_bytes()
+            digest = pipeline.input_hash(draft, "test")
+            self.assertIn(b"## Appendix: concordance", original)
+            runner.run(["citefinal", "credits"])
+        self.assertEqual(self.calls, ["citefinal"])
+        self.assertEqual(draft.read_bytes(), original)
+        self.assertEqual(pipeline.input_hash(draft, "test"), digest)
+        self.assertFalse(draft.with_name("concordance.md").exists())
+
 
     def test_example_paper_preserves_source_citation_positions(self):
         cfg = self.config
@@ -4795,7 +6162,9 @@ error_reports = "corrections@example.org"
             r"The trace-form computation uses \href{https://example.org/trace}{Example 5.4} "
             "to fix the normalization and {[}3{]} to check the sign.\n\n"
             "The sources are @one and @two.\n\n"
-            "See the cited sources. {[}see @one; @two{]}.\n"
+            "See the cited sources. {[}see @one; @two{]}.\n\n"
+            r"\subsection{Sources and checking}\label{sources-and-checking}" "\n\n"
+            "The run record does not establish a completed check of the proof by a proof assistant.\n"
             "\\end{document}\n"
         ))
         self.assertNotIn("paragraph-final citation list", self.console.getvalue())
@@ -4822,6 +6191,23 @@ error_reports = "corrections@example.org"
         )
         self.assertEqual(len(list(pipeline.bibliography_entries(assembly))), 4)
 
+    def test_paper_proof_checking_belongs_in_the_closing_section(self):
+        writer = self.config.folder("writer")
+        writer.mkdir(parents=True)
+        (writer / "assembled.md").write_text("# A bound\n\nThe bound holds.\n")
+        with (patch.object(pipeline, "run_codex", side_effect=self.fake_runner),
+              patch.object(subprocess, "run", side_effect=self.fake_pdflatex)):
+            pipeline.Pipeline(self.config).run(["paper"])
+        paper = self.config.folder("paper")
+        abstract = (paper / "abstract.md").read_text()
+        posting = (paper / "POSTING.md").read_text()
+        tex = (paper / "paper.tex").read_text()
+        for text in (abstract, posting, tex):
+            self.assertNotIn("Root axiom check:", text)
+            self.assertNotIn("Route axiom check:", text)
+        self.assertIn("Sources and checking", tex)
+        self.assertIn("proof assistant", tex.split("Sources and checking")[-1])
+
     def test_paper_requires_stage_counts_and_notice_disclosure_in_shared_abstract(self):
         cfg = pipeline.Config(self.data | {"notice_text": (
             "Prepared with {{model_families}}. {{lean_build_check}} "
@@ -4847,7 +6233,6 @@ error_reports = "corrections@example.org"
             ("confirmed 44", ("abstract.md", "POSTING.md"), "missing a required paragraph"),
             ("pinpoints unverified 3", ("POSTING.md",), "must copy the paper abstract"),
             ("66 citation occurrences", ("abstract.md", "POSTING.md"), "missing a required paragraph"),
-            ("Root axiom check", ("POSTING.md",), "must copy the paper abstract"),
         )
 
         with (patch.object(pipeline, "run_codex", side_effect=self.fake_runner),
@@ -4862,8 +6247,6 @@ error_reports = "corrections@example.org"
                 "Final bibliography has 5 entries.",
                 "Final citation check: confirmed 5, replaced 2, removed 1, pinpoints unverified 3, remaining unconfirmed 0.",
                 "Automated reviewers and graders can share blind spots.",
-                "Root build: not rebuilt by this pipeline.",
-                "Root axiom check: not run by this pipeline.",
             ):
                 self.assertIn(text, contents)
 
@@ -4968,16 +6351,12 @@ error_reports = "corrections@example.org"
                 calls = []
                 checked_bodies = []
                 route_status = "Route axiom check: not run by this pipeline."
+                supported = "The generated exposition is based on dependency extraction and scripted checks."
                 unsupported = "Optional material was checked against a 15% target."
 
                 def provenance(job, *, include_route):
                     posting = job.folder / "POSTING.md"
-                    summary = ("Root build: not rebuilt by this pipeline. "
-                               "Root axiom check: not run by this pipeline.")
-                    if include_route:
-                        summary += " " + route_status
-                    else:
-                        summary += " " + unsupported
+                    summary = supported if include_route else unsupported
                     with posting.open("a") as stream:
                         stream.write(f"\n### AI disclosures\n\n| Provenance | {summary} |\n")
 
@@ -4993,8 +6372,9 @@ error_reports = "corrections@example.org"
                     elif job.step == "papercheck":
                         lines = (check / "paper.tex").read_text().splitlines()
                         posting = (check / "POSTING.md").read_text()
-                        self.assertIn(route_status, (check / "paper.tex").read_text())
-                        self.assertIn(route_status, posting)
+                        self.assertNotIn(route_status, "\n".join(lines))
+                        self.assertIn(route_status, (check / "facts.md").read_text())
+                        self.assertIn("Sources and checking", "\n".join(lines))
                         self.assertIn("- `paper.pdf`\n", (check / "package-files.md").read_text())
                         field = next(i for i, line in enumerate(posting.splitlines(), 1)
                                      if line.startswith("| Provenance |"))
@@ -5004,7 +6384,7 @@ error_reports = "corrections@example.org"
                         checked_bodies.append(lines[lines.index("% Begin converted assembly") + 1:])
                         if scenario == "pass" or scenario == "fixed" and repaired:
                             self.assertNotIn(unsupported, posting)
-                            self.assertIn(route_status, posting.splitlines()[field - 1])
+                            self.assertIn(supported, posting.splitlines()[field - 1])
                             report = "PASS\n"
                         else:
                             title = next(i for i, line in enumerate(lines, 1) if line.startswith(r"\title{"))
@@ -5073,7 +6453,7 @@ error_reports = "corrections@example.org"
 
         missing = ("\n\nSome job manifests were missing or unreadable. "
                    "The model list reflects the available records.")
-        build_sentence = " The pipeline did not rebuild the root or run a root axiom check."
+        build_sentence = " See Sources and checking for the scope of proof checking."
         openai_only = "This paper used OpenAI models via Codex." + build_sentence + missing
         paper = cfg.folder("paper")
         runner = pipeline.Pipeline(cfg)
@@ -5136,7 +6516,7 @@ error_reports = "corrections@example.org"
                          {"writer": "unknown", "why": "unknown", "related": "unknown", "lit": "claude"})
 
 
-    def test_paper_notice_distinguishes_success_from_failed_or_missing_axiom_checks(self):
+    def test_paper_closing_disclosure_distinguishes_completed_and_unverified_checks(self):
         cfg = pipeline.Config(self.data | {
             "notice_text": "Generated by {{model_families}}. {{lean_build_check}}",
         }, self.base)
@@ -5157,23 +6537,26 @@ error_reports = "corrections@example.org"
         with (patch.object(pipeline, "run_codex", side_effect=build_and_write),
               patch.object(subprocess, "run", side_effect=self.fake_pdflatex)):
             for build_status, exit_record, axiom_output, expected in (
-                ("not run", "", "", "The pipeline did not rebuild the root or run a root axiom check."),
+                ("not run", "", "", "does not establish a completed check"),
                 ("succeeded", "Root axiom command exit: 0\n", "'Demo.root' does not depend on any axioms\n",
-                 "The pipeline completed a Lean build and axiom check of the root."),
+                 "A proof assistant checked the formal proof of the theorem."),
                 ("succeeded", "Root axiom command exit: 1\n", "",
-                 "The pipeline built the root in Lean, and the axiom check failed."),
-                ("succeeded", "", "", "The pipeline built the root in Lean. No completed axiom check was recorded."),
-                ("failed", "", "", "The Lean build of the root failed. The axiom check was not run."),
+                 "did not establish that this proof uses only standard assumptions"),
+                ("succeeded", "", "", "did not establish that this proof uses only standard assumptions"),
+                ("failed", "", "", "does not establish a completed check"),
             ):
                 with self.subTest(build=build_status, exit_record=exit_record):
                     runner.run(["build-and-plan", "paper"], force=["build-and-plan"])
                     notice = (
-                        "Generated by OpenAI models via Codex. " + expected
+                        "Generated by OpenAI models via Codex. See Sources and checking for the scope of proof checking."
                         + "\n\nSome job manifests were missing or unreadable. "
                         "The model list reflects the available records."
                     )
                     self.assertEqual((paper / "notice.tex").read_text(), notice)
-                    self.assertIn(notice, (paper / "paper.tex").read_text())
+                    tex = (paper / "paper.tex").read_text()
+                    self.assertIn(notice, tex)
+                    self.assertIn(expected, tex.split(r"\label{sources-and-checking}")[-1])
+                    self.assertNotIn("Root axiom check:", tex)
 
     def test_paper_discloses_root_checks_from_build_records(self):
         cfg = self.config
@@ -5199,8 +6582,12 @@ error_reports = "corrections@example.org"
                 self.assertIn(f"- {status}\n", (paper / "facts.md").read_text())
                 active = "\n".join(line for line in (paper / "paper.tex").read_text().splitlines()
                                    if not line.startswith("%"))
-                self.assertEqual(active.count(status), 1)
-                self.assertIn(status, (paper / "POSTING.md").read_text())
+                self.assertNotIn(status, active)
+                self.assertNotIn(status, (paper / "POSTING.md").read_text())
+            checking = active.split(r"\label{sources-and-checking}")[-1]
+            expected = ("A proof assistant checked the formal proof" if build == "succeeded"
+                        else "does not establish a completed check")
+            self.assertIn(expected, checking)
 
         runner = pipeline.Pipeline(cfg)
         with (patch.object(pipeline, "run_codex", side_effect=build_and_write),
@@ -5270,8 +6657,9 @@ error_reports = "corrections@example.org"
                 facts = (cfg.folder("paper") / "facts.md").read_text()
                 self.assertIn("Root axiom check: completed (sorryAx or nonstandard axioms).", facts)
                 self.assertIn(f"Unexpected root axioms: {axiom}.", facts)
-                self.assertIn("the axiom check found sorryAx or nonstandard axioms (see the process account).",
-                              (cfg.folder("paper") / "notice.tex").read_text())
+                notice = (cfg.folder("paper") / "notice.tex").read_text()
+                self.assertNotIn(axiom, notice)
+                self.assertIn("See Sources and checking for the scope of proof checking.", notice)
                 self.assertEqual(self.calls, [])
         transcript.write_text("'Other.root' does not depend on any axioms\n")
         self.assertIn("- Root axiom check: failed.\n", runner.paper_facts())
@@ -5279,8 +6667,11 @@ error_reports = "corrections@example.org"
         with (patch.object(pipeline, "run_codex", side_effect=self.fake_runner),
               patch.object(subprocess, "run", side_effect=self.fake_pdflatex)):
             runner.run(["paper"])
+        tex = (cfg.folder("paper") / "paper.tex").read_text()
         self.assertIn("Root axiom check: completed (no axioms reported).",
-                      (cfg.folder("paper") / "paper.tex").read_text())
+                      (cfg.folder("paper") / "facts.md").read_text())
+        self.assertIn("A proof assistant checked the formal proof", tex.split(r"\label{sources-and-checking}")[-1])
+        self.assertNotIn("Root axiom check:", tex)
 
     def test_nonzero_axiom_exit_rejects_valid_diagnostic(self):
         cfg = self.config

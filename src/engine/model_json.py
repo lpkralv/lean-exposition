@@ -4,6 +4,32 @@ import json
 import re
 
 
+MANUSCRIPT_CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def manuscript_edit_error(source, replacement, span=None):
+    """Reject damaged manuscript text before applying a decoded JSON edit."""
+    if match := MANUSCRIPT_CONTROL.search(replacement):
+        return f"Invalid manuscript text: control character or surrogate U+{ord(match[0]):04X} in JSON text"
+    if "\n" not in replacement:
+        return None
+    from manuscript_layout import formulas, markup
+
+    start, end = (0, len(source)) if span is None else span
+    updated = source[:start] + replacement + source[end:]
+
+    def math_linebreaks(text, stop):
+        # The regular inline scanner excludes whitespace next to a dollar.
+        # Keep offsets while exposing an escaped newline at either edge.
+        visible = markup(text).replace("\n", "↩")
+        return sum(text[max(start, item.start):min(stop, item.end)].count("\n")
+                   for item in formulas(visible) if item.start < stop and start < item.end)
+
+    if math_linebreaks(updated, start + len(replacement)) > math_linebreaks(source, end):
+        return "Invalid manuscript text: new newline inside math in JSON text"
+    return None
+
+
 def encodable_reply(value):
     """Keep serializable siblings when a JSON escape decodes to a lone surrogate."""
     try:
@@ -30,7 +56,7 @@ def encodable_reply(value):
         return [safe_row(row) for row in value]
     if isinstance(value, dict):
         result = value.copy()
-        for field in ("findings", "edit_verdicts", "claim_verdicts"):
+        for field in ("findings", "edit_verdicts", "claim_verdicts", "verdicts", "edits"):
             if isinstance(result.get(field), list):
                 result[field] = [safe_row(row) for row in result[field]]
         if isinstance(result.get("checks"), dict):
@@ -70,7 +96,7 @@ def _contains_json_fragment(prose, expected_fields):
     return bool(candidates and not candidates.isdisjoint(expected_fields))
 
 
-def parse_model_json(text, *, expected_fields=(), repair_latex=False):
+def parse_model_json(text, *, expected_fields=(), repair_latex=False, citation_commentary=False):
     """Unwrap a single model response, keeping JSON syntax and schema checks separate."""
     text = text.strip()
     try:
@@ -78,6 +104,7 @@ def parse_model_json(text, *, expected_fields=(), repair_latex=False):
     except json.JSONDecodeError:
         pass
     outside = ()
+    match = None
     fence = re.compile(r"^```(?:json)?[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.I | re.M | re.S)
     if re.search(r"^```", text, re.M):
         matches = list(fence.finditer(text))
@@ -99,6 +126,13 @@ def parse_model_json(text, *, expected_fields=(), repair_latex=False):
         repaired = re.sub(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})?',
                           lambda match: match[0] if match[1] is not None else r"\\", text)
         payload = json.loads(repaired, object_pairs_hook=_unique_keys)
+    # Repair writers cite required_evidence line ranges as inline Markdown.
+    # Ignore only that notation in the commentary, never in the answer.
+    if "edits" in expected_fields and "answers" in expected_fields:
+        outside = (re.sub(r"`\[\[\d+, *\d+\]\]`", "", prose) for prose in outside)
+    if citation_commentary and match:
+        # Numbered references in accompanying prose are not additional verdicts.
+        outside = (re.sub(r"(?<=\w) +\[\d+\](?!\s*:)|\(\[\d+\]\)", "", prose) for prose in outside)
     if any(_contains_json_fragment(prose, expected_fields) for prose in outside):
         raise ValueError("Unexpected JSON outside the fence")
     return payload

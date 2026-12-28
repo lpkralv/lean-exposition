@@ -71,7 +71,7 @@ def test_unbuilt_packages_follow_selected_imports(tmp_path):
     with (project / "lakefile.toml").open("a") as config:
         config.write('\n[[require]]\nname = "tool"\npath = "tool-package"\n')
     subprocess.run(["lake", "update"], cwd=project, check=True)
-    cli = [TOOL / "bin/lean-exposition", "plan", "--backend", "codex", "--state-dir", tmp_path / "state",
+    cli = [TOOL / "scripts/lean-exposition", "plan", "--backend", "codex", "--state-dir", tmp_path / "state",
            "--project", project, "--root", "Example.tri_twice", "--dependency-job-limit", "1"]
     unused = subprocess.run(cli, capture_output=True, text=True)
     assert unused.returncode == 0, unused.stderr

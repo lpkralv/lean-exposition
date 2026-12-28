@@ -227,6 +227,28 @@ def provider_stub(tmp_path, review, monkeypatch, responses):
     return attempts
 
 
+def test_input_request_retry_stops_after_second_failure(tmp_path, review, monkeypatch):
+    run = tmp_path / "run"
+    directory = run / "auto/gate"
+    directory.mkdir(parents=True)
+    source = directory / "before-cut.md"
+    source.write_text("Text to review.")
+    response = "The input file is missing. Please upload the manuscript."
+    attempts = provider_stub(run, review, monkeypatch, [response, response])
+    state = dict(version=0, slots={"journal-1": dict(engine=ENGINE)}, review_policy=7)
+    stage = directory / "optional-cut"
+    for _ in range(2):
+        with pytest.raises(review.PipelineError, match=r"Tool could not read the packet.*auto-diagnostic.txt") as error:
+            review.editorial(directory, state, attempts, "optional-cut", "journal-1",
+                             "Return a JSON object with a delete array.", {"before-cut.md": source},
+                             lambda _: pytest.fail("An input request passed validation"), {"delete"})
+        assert response not in str(error.value)
+    assert [(row["id"], row["kind"]) for row in attempts.records()] == [(1, "initial"), (2, "retry")]
+    assert "`before-cut.md`" in (stage / "TASK-retry.md").read_text()
+    assert (run / "auto-diagnostic.txt").read_text().count(response) == 2
+    assert not (stage / "result.json").exists()
+
+
 @pytest.mark.parametrize("change", ["none", "input", "prompt", "engine", "hash"])
 def test_failed_reply_revalidated_before_admission(tmp_path, review, monkeypatch, change):
     prompt = "Review this packet."
@@ -248,7 +270,9 @@ def test_failed_reply_revalidated_before_admission(tmp_path, review, monkeypatch
     pending = tmp_path / "revise/reply-1.json"
     saved = json.loads(pending.read_bytes())
     assert json.loads(pending.with_suffix(".raw").read_bytes())[-1]["result"] == '[{"edit":"first reply"}]'
-    assert saved["prompt_sha256"] == hashlib.sha256(prompt.encode()).hexdigest()
+    task = (pending.parent / "TASK.md").read_bytes()
+    assert b"`manuscript.md`" in task
+    assert saved["prompt_sha256"] == hashlib.sha256(task).hexdigest()
     if change == "input":
         packet.write_text("Another draft")
     elif change == "prompt":
@@ -658,7 +682,16 @@ def test_incomplete_scope_never_applies_batch(tmp_path, review, monkeypatch, def
         return
     reason = dict(missing="missing", duplicate="duplicated", unknown="unknown", authorization="must quote",
                   duplicate_key="Invalid JSON")
-    if defect in ("missing", "unknown", "authorization", "duplicate"):
+    if defect == "authorization":
+        attempts.call_cap = 2
+        for _ in range(2):
+            with pytest.raises(review.RunPaused, match="exceeds call cap 2"):
+                review.revise(tmp_path, state, attempts, rulings.values())
+        pending = review.read_record(tmp_path / "scope-check/quote-failures.json")
+        assert "invented authority" in pending["1"] and "Nearest candidate span" in pending["1"]
+        assert len(attempts.records()) == 2
+        return
+    if defect in ("missing", "unknown", "duplicate"):
         attempts.call_cap = 2
         for _ in range(2):
             assert review.revise(tmp_path, state, attempts, rulings.values()).decode() == source
@@ -875,7 +908,7 @@ def test_completed_target_delta_replays_with_finding_hold(tmp_path, review, monk
     saved = review.read_record(receipt)
     # Recreate the round-4 packet on these same frozen files. Its target
     # verdict alone could formerly clear F8.
-    prompt = saved["packet"]["prompt"].splitlines()
+    prompt = saved["packet"]["prompt"].partition("\n\n## Packet inputs\n")[0].splitlines()
     line = next(i for i, text in enumerate(prompt) if text.startswith("For these rulings,"))
     prompt[line] = "These rejected rulings remain unresolved in this candidate: " + key
     if numbered:
@@ -1262,5 +1295,55 @@ def test_collateral_requires_anchored_complete_coverage(review, defect):
         row["anchor"] = "old claim"
     else:
         row["status"] = "OK"
-    with pytest.raises(review.PipelineError, match="(cover every target|unanchored)"):
+    rejected = validate_rows(rows, targets, "new claim", collect=True)
+    affected = "edit" if defect in {"old quote", "verdict"} else "collateral"
+    assert list(rejected) == [affected]
+    assert affected in rejected[affected]
+    with pytest.raises(review.PipelineError, match=affected):
         validate_rows(rows, targets, "new claim")
+
+
+@pytest.mark.parametrize("retry_valid", [True, False])
+def test_auto_stage_resumes_one_validation_retry(tmp_path, review, monkeypatch, retry_valid):
+    directory = tmp_path / "run/auto/gate"
+    directory.mkdir(parents=True)
+    attempts = provider_stub(directory.parents[1], review, monkeypatch,
+                             ['{"answer":1}', '{"answer":2}' if retry_valid else '{"answer":3}'])
+    attempts.retry_validation = True
+    state = dict(version=0, slots={"journal-1": dict(engine=ENGINE)}, review_policy=7)
+    message = "The answer must be 2.\nCheck the second line of the source."
+    source = directory / "source.md"
+    source.write_text("First line.\nSecond line: 2.\n")
+
+    def validate(reply):
+        if reply["answer"] != 2:
+            raise review.PipelineError(message)
+
+    def submit(ledger):
+        return review.editorial(directory, state, ledger, "example", "journal-1",
+                                "Read source.md and return the answer.", {"source.md": source},
+                                validate, {"answer"})
+
+    admit = attempts.admit
+    def pause_retry(jobs):
+        if jobs[0].retry:
+            raise review.RunPaused("Dispatch denied for the test")
+        return admit(jobs)
+
+    attempts.admit = pause_retry
+    with pytest.raises(review.RunPaused, match="Dispatch denied"):
+        submit(attempts)
+    stage = directory / "example"
+    assert message in (stage / "TASK-retry.md").read_text()
+    assert json.loads((stage / "validation-1.json").read_bytes()) == {"message": message}
+
+    attempts.admit = admit
+    if retry_valid:
+        assert submit(attempts) == submit(None) == {"answer": 2}
+    else:
+        for _ in range(2):
+            with pytest.raises(review.ValidationFailure, match="The answer must be 2"):
+                submit(attempts)
+        assert json.loads((stage / "validation-2.json").read_bytes()) == {"message": message}
+    assert [(row["id"], row["kind"]) for row in attempts.records()] == [(1, "initial"), (2, "retry")]
+    assert all((stage / f"reply-{number}.raw").stat().st_size for number in (1, 2))

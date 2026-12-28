@@ -24,8 +24,9 @@ def test_explain_plan_estimate_and_approved_run(tmp_path):
                                        "{step}", "{output_file}"])
     local_bin = tmp_path / "installed bin"
     subprocess.run([TOOL / "install-launcher", local_bin], check=True)
-    env = os.environ | {"PATH": str(local_bin) + os.pathsep + os.environ["PATH"], "XDG_STATE_HOME": str(tmp_path / "state"),
-                        "root": "Example.tri_twice", "models": str(models), "call_cap": "100"}
+    state_dir = tmp_path / "custom state"
+    env = os.environ | {"PATH": str(local_bin) + os.pathsep + os.environ["PATH"], "state_dir": str(state_dir),
+                        "root": "Example.tri_twice", "models": str(models), "call_cap": "100", "draft_only": "1"}
 
     env.pop("CLAUDE_PLUGIN_ROOT", None)
 
@@ -37,6 +38,7 @@ def test_explain_plan_estimate_and_approved_run(tmp_path):
 
     preview = shell(plan.strip() + ' --audience "a graduate seminar"')
     directory = planned(preview)
+    assert directory.parent == state_dir.resolve()
     assert "Intended reader: a graduate seminar" in preview.stdout
     assert "Example.tri_twice in Example (Example.lean:5)" in preview.stdout
     assert json.loads((directory / "plan.json").read_text())["project"] == str(project.resolve())
@@ -56,6 +58,25 @@ def test_explain_plan_estimate_and_approved_run(tmp_path):
     assert fields["Run ID"] == directory.name
     writer_task = directory / "jobs/Example.tri_twice-writer/TASK.md"
     assert "Reader: a graduate seminar." in writer_task.read_text()
+
+
+def test_explain_defaults_to_auto_with_recorded_state_directory(tmp_path):
+    skill = (TOOL / "skills/explain/SKILL.md").read_text()
+    setup, plan, _, run = re.findall(r"```sh\n(.*?)```", skill, re.S)
+    launcher = tmp_path / "lean-exposition"
+    launcher.write_text('#!/bin/sh\nprintf "%s\n" "$@"\n')
+    launcher.chmod(0o755)
+    state = str(tmp_path / "custom state")
+    env = os.environ | dict(PATH=str(tmp_path) + os.pathsep + os.environ["PATH"], state_dir=state,
+                            backend="codex", root="Example.tri_twice", run_id="example", call_cap="60")
+    for key in ("draft_only", "models", "profile", "form", "no_accept", "front_matter"):
+        env.pop(key, None)
+    planned = subprocess.run(["sh", "-ec", setup + plan], env=env, text=True, capture_output=True, check=True)
+    assert planned.stdout.splitlines() == [
+        "--state-dir", state, "plan", "--project", ".", "--root", "Example.tri_twice", "--backend", "codex",
+    ]
+    launched = subprocess.run(["sh", "-ec", setup + run], env=env, text=True, capture_output=True, check=True)
+    assert launched.stdout.splitlines() == ["--state-dir", state, "auto", "example", "--call-cap", "60"]
 
 
 @pytest.mark.skipif(not shutil.which("claude"), reason="fresh-session discovery requires Claude Code")

@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from review_history import contained, encoded, observation_category, publish, sha
 from review_paper import PAPER_FILES, PDF, TEXT, URL
 from report_markup import report_keyword
+from text_match import contains, same_passage
 from run_pipeline import PipelineError, input_hash, read_record
 
 FEATURE = "evidence-retry"
@@ -42,18 +43,29 @@ def reconcile(rows, blockers):
         if candidates:
             result.append(candidates.pop(0))
         else:
-            result.append(obligation(message.partition(": ")[0], "unknown", message))
+            key = message.partition(": ")[0]
+            result.append(obligation(key, "layout" if key.startswith("layout/") else "unknown", message))
     return result
 
 
 def would_park(record):
     rows = record.get("obligations", [])
-    return (record.get("status") == "held" and record.get("checks_complete") is True
-            and bool(rows) and [r["blocker"] for r in rows] == record["blockers"]
-            and all(r["category"] in {"B2", "E"} and r["action"] for r in rows))
+    if record.get("status") != "held" or not rows or [r["blocker"] for r in rows] != record["blockers"]:
+        return False
+    missing = record.get("unreadable_readers", ())
+    if not (missing or record.get("checks_complete") is True):
+        return False
+    version = f"v{record.get('version')}"
+    missing_ids = {f"{version}/{slot}/{kind}" for slot in missing
+                   for kind in ("report-format", "proof-verdict", "unreadable-reply")}
+    return all((row["category"] in {"B2", "E"} and row["action"])
+               or (row["category"] == "unknown" and (row["id"] in missing_ids or missing and row["id"] == version
+                   and row["blocker"] == "Release gates incomplete for this manuscript")) for row in rows)
 
 
 def ruling_category(row, original):
+    if original.get("unreadable_review") or (original.get("unclassified_review") and row["decision"] == "held"):
+        return "unknown"
     category = observation_category(report_keyword(row["classification"]), original.get("observation", ""))
     if row["contested"] or category == "A":
         return "A"
@@ -100,9 +112,10 @@ def coverage_bindings(directory, state, rows, protected, ledger):
         c = missing.get(ref)
         quote = b.get("source_quote")
         if (c and counts[ref] == 1 and c["line"] == r["line"] and 1 <= r["line"] <= len(lines)
-                and lines[r["line"]-1] == b.get("claim") and r["quote"] in b["claim"]
+                and isinstance(b.get("claim"), str) and same_passage(lines[r["line"]-1], b["claim"])
+                and contains(lines[r["line"]-1], r["quote"])
                 and c["result"] in numbered_results(b["claim"]) and editions.get(c["key"]) == [[edition]]
-                and b.get("edition") == edition and isinstance(quote, str) and quote in source
+                and b.get("edition") == edition and contains(source, quote)
                 and c["result"] in numbered_results(quote) and len(quote.split()) >= 4):
             action = f"Recheck {ref} against the frozen edition {state['hashes'][PDF]}"
             bindings[r["id"]] = bindings[f"{directory.name}/citation/{ref}"] = action
@@ -114,13 +127,13 @@ def outstanding_coverage(directory, ledger):
     from review_citations import reference_span
     base = read_record(directory.parent / "base.json")
     for row in base["coverage"]:
-        line, start, end, locator = reference_span(row["reference"])
+        line, start, end, locator = reference_span(row.get("coordinates", row["reference"]))
         matched = []
         for verdict in ledger["citations"]:
             if (verdict["status"] != "VERIFIED" or verdict.get("key") != row["key"]
                     or verdict["url"] != row["edition"] or verdict["reference"].startswith("unbound-row-")):
                 continue
-            n, left, right, result = reference_span(verdict["reference"])
+            n, left, right, result = reference_span(verdict.get("coordinates", verdict["reference"]))
             if n == line and left <= start < end <= right and result == locator:
                 matched.append(verdict)
         if len(matched) != 1:
@@ -140,7 +153,7 @@ def citation_receipt(directory, state, *, commit=False):
 
 
 def check_full_panel(directory, state):
-    from release_review import reader_packet, saved_reader_report
+    from release_review import archived_reader_identity, reader_packet, recover_reader, saved_reader_report
     from run_pipeline import Job, Model
     from review_replies import matches_manifest
     for name, slot in state["slots"].items():
@@ -150,13 +163,22 @@ def check_full_panel(directory, state):
         attempt = records[-1]["id"]
         manifest = directory / name / f"reply-{attempt}.json"
         packet, attachments, _ = reader_packet(name, directory, state)
+        saved = read_record(manifest)
+        packet = archived_reader_identity(packet, attachments, state, name, saved.get("packet", {}).get("prompt"),
+                                          retry=records[-1]["kind"] == "retry")
         job = reader_step(state) + "/" + name
-        if (not manifest.with_suffix(".raw").is_file() or not matches_manifest(read_record(manifest),
+        if (not packet or not manifest.with_suffix(".raw").is_file() or not matches_manifest(saved,
                 directory.parents[1].name, job, attempt, packet, attachments)):
             raise PipelineError(f"Missing generation-bound full reader packet: {name}")
+        if slot.get("unavailable"):
+            # The attempt is bound, but the saved report records missing coverage.
+            # Disposition holds release without treating the placeholder as a model verdict.
+            continue
         reader = Job(reader_step(state), directory / name, directory, "", Model(**slot["engine"]),
                      False, (), (), grader=name)
         raw = saved_reader_report(reader, directory, state, slot["attempts"])
+        if raw is not None and state.get("findings_format") == 2:
+            raw = recover_reader(raw, directory, state, name)
         report = (directory / name / "report.md").read_bytes().split(b"\n", 5)
         if raw is None or len(report) != 6 or report[-1] != (raw.strip() + "\n").encode():
             raise PipelineError(f"Reader verdict differs from the generation response: {name}")
@@ -164,6 +186,8 @@ def check_full_panel(directory, state):
 
 def reader_step(state):
     step = "release-review" if state["version"] == 1 else f"release-review-v{state['version']}"
+    if citation_pass := state.get("reader_citation_pass"):
+        step += "-citations-" + citation_pass
     return step + "-evidence-" + state["evidence_generation"] if "evidence_generation" in state else step
 
 
@@ -215,12 +239,12 @@ def evidence_root(root, plan):
     return active
 
 
-def retry(pipeline, root, record, attempts):
+def retry(pipeline, root, record, attempts, *, unreadable=False):
     from release_review import CITATIONS, collect_round, pending_slot
     from review_citations import verify_citations
-    from review_revision import adjudicate, check_delta, checked_disposition, disposition, round_rulings
+    from review_revision import adjudicate, check_delta, checked_disposition, disposition
     from portable_build import write_json
-    if not record or not would_park(record):
+    if not record or not (unreadable or would_park(record)):
         raise PipelineError("Evidence retry requires a completed parked disposition")
     canonical = pipeline.run_dir / "release-review"
     version = record["version"]
@@ -228,10 +252,13 @@ def retry(pipeline, root, record, attempts):
     base = dict(version=version, manuscript_sha256=record["manuscript_sha256"],
                 disposition=input_hash(current / "disposition.json", "base disposition"),
                 parent=read_record(canonical / "active-evidence.json") or None,
-                affected=record["obligations"])
+                affected=record.get("obligations", []))
     citations = read_record(current / "inputs" / CITATIONS)["citations"]
-    keys = {r["id"] for r in record["obligations"] if r["category"] == "B2"}
+    keys = {r["id"] for r in base["affected"] if r["category"] == "B2"} if not unreadable else set()
+    if unreadable:
+        base["reason"] = "unreadable citation reply"
     base["coverage"] = [dict(reference=c["reference"], key=c["key"],
+                             **({"coordinates": c["coordinates"]} if "coordinates" in c else {}),
                              edition=(current / "inputs" / URL).read_text())
                         for c in citations if f"{current.name}/citation/{c.get('reference')}" in keys]
     key = sha(encoded(base))
@@ -278,7 +305,8 @@ def retry(pipeline, root, record, attempts):
     history = []
     for n in range(1, version):
         prior = folder / f"v{n}"
-        rows = round_rulings(read_record(prior / "adjudicate/result.json")["result"], n)
+        from review_settling import rules
+        rows = rules(prior)
         history.append((prior, read_record(prior / "round.json"), rows))
     history.append((directory, state, adjudicate(directory, state, attempts)))
     obligations = []

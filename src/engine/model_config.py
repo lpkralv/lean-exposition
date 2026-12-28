@@ -11,6 +11,14 @@ class PipelineError(Exception):
     pass
 
 
+class RunPaused(PipelineError):
+    """A dispatch requirement needs attention before the run can continue."""
+
+
+class ProviderAccessPaused(RunPaused):
+    """A dispatched provider reported an authentication or usage limit."""
+
+
 BACKEND_DEFAULT = "<backend default>"
 
 LEVELS = {
@@ -46,6 +54,10 @@ class Model:
     family: str
     command: tuple[str, ...] = ()
     refuse_api_key: bool = True
+
+    def __post_init__(self):
+        # Settings round-tripped through JSON arrive with a list here; keep Model hashable.
+        object.__setattr__(self, "command", tuple(self.command))
 
 
 class ModelConfig:

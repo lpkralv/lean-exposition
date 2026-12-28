@@ -7,7 +7,7 @@
     {
       "name": "lean-exposition",
       "source": "./",
-      "description": "Explain, review and package a Lean 4 proof as a credited Markdown exposition. Follow the example in examples/triangular/.",
+      "description": "Turn a Lean 4 proof into a readable mathematical explanation. Estimate model usage, draft the argument, check it against the proof and export a reviewed copy.",
       "repository": "https://github.com/lpkralv/lean-exposition"
     }
   ],

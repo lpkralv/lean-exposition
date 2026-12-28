@@ -76,7 +76,7 @@ def imported_reply(job, records, request, identity, compatible, dispatch_inputs,
     return raw, prompt, provenance
 
 
-def saved_replies(job, records, identity, compatible, dispatch_inputs):
+def saved_replies(job, records, identity, compatible, dispatch_inputs, *, include_stops=False):
     # Attempt-number order is independent of filesystem timestamp precision.
     # Older reply.json files can originate in the former automatic legacy-log
     # recovery path. Their manifest was not necessarily captured at dispatch.
@@ -93,9 +93,14 @@ def saved_replies(job, records, identity, compatible, dispatch_inputs):
                 or any(record[k] != getattr(job.engine, k) for k in ("backend", "model", "effort"))):
             continue
         raw_path = pending.with_suffix(".raw")
-        if not raw_path.is_file() or record["outcome"] not in {None, "error", "exit 0"}:
+        if not raw_path.is_file():
             continue
         raw = raw_path.read_bytes()
+        if record["outcome"] not in {None, "error", "exit 0"}:
+            # Failure evidence only. Never reuse a nonzero exit as an answer.
+            if not (include_stops and job.engine.backend == "claude" and record["outcome"].startswith("exit ")
+                    and classifier_stop(raw.decode("utf-8", errors="replace"))):
+                continue
         if not raw and record["outcome"] in {None, "error"}:
             continue  # Interrupted before producing a response. Try the preceding bound attempt.
         # Without a recorded exit, Codex needs its terminal success event.
@@ -111,7 +116,18 @@ def prepare_reply(job, attempt, identity, dispatch_inputs):
     manifest = job.folder / f"reply-{attempt}.json"
     raw_path = manifest.with_suffix(".raw")
     raw_path.touch(exist_ok=False)
+    from packet_prompt import READ_VIEW
+    view = READ_VIEW.get()
+    projected = {"read_view": dict(prompt=view.prompt, inputs=view.inputs)} if view else {}
     write_json(manifest, dict(run=job.folder.parents[2].name, job=job.name, attempt=attempt, packet=identity,
-                              dispatch_inputs=dispatch_inputs, prompt_sha256=hashlib.sha256(identity["prompt"].encode()).hexdigest()))
+                              dispatch_inputs=dispatch_inputs, prompt_sha256=hashlib.sha256(identity["prompt"].encode()).hexdigest(), **projected))
     # The subprocess writes straight to this attempt's raw sidecar.
     return raw_path
+
+
+def classifier_stop(log):
+    """Only harness events count. Manuscript text and assistant/tool output cannot opt in."""
+    return any(event.get("type") == "user" and event.get("isSynthetic") is True
+               and event.get("refusal_retry") is True
+               and isinstance(event.get("refused_message_id"), str) and event["refused_message_id"].strip()
+               for event in log_events(log))

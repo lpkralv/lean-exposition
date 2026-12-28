@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import pytest
 
-from test_release_review import plan_review_run
+from test_release_review import paper_conventions, plan_review_run
 
 
 @pytest.fixture
@@ -89,7 +89,7 @@ def test_opted_in_lifecycle(tmp_path, monkeypatch):
     form = tmp_path / "owner.json"
     form.write_bytes(payload([answer("version", "Edition Alpha"),
                               answer("venue", "", status="unresolved", uses=[], material=True)]))
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, decisions=form)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, decisions=form)
     printed = json.loads(cli("owner-decisions-form").stdout)
     assert printed["series"][0]["status"] == "unresolved"
     plan = json.loads((run / "plan.json").read_bytes())
@@ -148,7 +148,7 @@ def test_governed_revision_and_credit_omission(tmp_path, monkeypatch):
     decisions.write_bytes(payload([answer("literature", "Retain the present comparison.",
                                           forbidden=["at index n+1"]),
                                   answer("credits", "Drop the drafting attributions.", value="omit")]))
-    cli, run = plan_review_run(tmp_path, monkeypatch, decisions=decisions)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, decisions=decisions)
     cli("run", run.name)
     assembled = (run / "jobs/Example.tri_twice-credits/assembled.md").read_bytes()
     assert b"Specific credits omitted by request." in assembled
@@ -196,7 +196,7 @@ def test_conversation_to_frozen_plan_and_amended_review(tmp_path, monkeypatch):
 
     form = tmp_path / "series.json"
     def before(*args):
-        return invoke(TOOL / "bin/lean-exposition", tmp_path, tmp_path / "state", *args)
+        return invoke(TOOL / "scripts/lean-exposition", tmp_path, tmp_path / "state", *args)
 
     root = "Example.tri_twice"
     series = ["--root", root, "--form", form]
@@ -207,14 +207,13 @@ def test_conversation_to_frozen_plan_and_amended_review(tmp_path, monkeypatch):
     before("owner-answer", *series, "--owner", "Editor", "--question", "literature",
            "--wording", "Defer comparisons.", "--use", "review")
 
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, decisions=form, legacy=False)
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, decisions=form, legacy=False)
     plan = json.loads((run / "plan.json").read_bytes())
     assert set(plan["review_workflow"]["features"]) == {
         "review-history", "owner-decisions", "citation-inventory", "stable-prefixes", "collateral-check", "evidence-retry"}
-    assert plan["review_workflow"]["max_rounds"] == 3
-    assert "needs a call cap" in cli("run", run.name, check=False).stderr
+    assert "Version limit:" not in cli("status", run.name).stdout
     doc = tmp_path / "paper.md"
-    doc.write_text("# A sum\n\n## About this document\n\nSeminar notes.\n")
+    doc.write_text(paper_conventions("# A sum\n\n## About this document\n\nSeminar notes.\n"))
     cli("review", run.name, "--manuscript", doc, "--call-cap", "70", NO_FINDINGS="1")
     assert "Defer comparisons." in (run / "release-review/v1/journal-1/TASK.md").read_text()
 
@@ -236,10 +235,10 @@ def test_conversation_to_frozen_plan_and_amended_review(tmp_path, monkeypatch):
 
 
 def test_review_version_limit_preserves_reviewed_bytes(tmp_path, monkeypatch):
-    cli, run = plan_review_run(tmp_path, monkeypatch, mixed_external=True, legacy=False,
+    cli, run = plan_review_run(tmp_path, monkeypatch, sections_per_example=0, mixed_external=True, legacy=False,
                                plan_options=("--max-rounds", "1"))
     paper = tmp_path / "draft.md"
-    paper.write_text("# Note\n\n## About this document\n\nSeminar.\n")
+    paper.write_text(paper_conventions("# Note\n\n## About this document\n\nSeminar.\n"))
     cli("review", run.name, "--manuscript", paper, "--call-cap", "30", NO_FINDINGS="1")
     current = run / "release-review/current.json"
     before = current.read_bytes()

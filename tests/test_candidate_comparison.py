@@ -28,7 +28,7 @@ end Example
     state = os.environ | {"XDG_STATE_HOME": str(tmp_path / "state")}
 
     def plan(root, *options):
-        output = subprocess.check_output([TOOL / "bin/lean-exposition", "plan", "--backend", "codex", "--root", root, *options],
+        output = subprocess.check_output([TOOL / "scripts/lean-exposition", "plan", "--backend", "codex", "--root", root, *options],
                                          cwd=project, env=state, text=True)
         directory = next(line.removeprefix("Run directory: ") for line in output.splitlines()
                          if line.startswith("Run directory: "))

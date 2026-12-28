@@ -92,7 +92,8 @@ def build_graph(directory, modules, configured_roots):
         if missing:
             raise ValueError(f"Configured roots are absent or ambiguous: {sorted(missing)}")
         roots = sorted({groups[node] for node in configured_roots})
-    if not roots:
+    # An explicitly empty root list requests a project inventory for survey.
+    if not roots and configured_roots != []:
         raise ValueError("No theorem roots found in the selected modules.")
 
     cone = set().union(*(reachable(folded_project["full"], root) for root in roots))
@@ -129,17 +130,18 @@ def extract_graph(base, modules, roots, executable, output, target):
         directory = Path(stage)
         manifest = directory / "modules.tsv"
         write_manifest(manifest, modules)
-        artifacts = ["nodes.jsonl", "edges.jsonl", "explicit_edges.jsonl",
-                     "graph.sqlite", "report.md"]
+        artifacts = ["nodes.jsonl", "edges.jsonl", "explicit_edges.jsonl", "graph.sqlite"]
         subprocess.run([executable, manifest, directory / "modules.jsonl",
                         directory / "nodes.jsonl", directory / "edges.jsonl"], check=True)
         graph = build_graph(directory, modules, roots)
-        counts = keyword_counts(modules)
         write_database(directory / "graph.sqlite", base, modules, graph)
-        write_report(directory / "report.md", target, modules, graph, counts, roots)
+        if roots != []:
+            write_report(directory / "report.md", target, modules, graph, keyword_counts(modules), roots)
+            artifacts.append("report.md")
         for artifact in artifacts:
             (directory / artifact).replace(output / artifact)
-    print(f"{target}: {len(graph['identities'].nodes):,} declarations, "
-          f"{len(graph['cone']):,}/{len(graph['representatives']):,} in cone. "
-          f"See {output / 'report.md'}.")
+    if roots != []:
+        print(f"{target}: {len(graph['identities'].nodes):,} declarations, "
+              f"{len(graph['cone']):,}/{len(graph['representatives']):,} in cone. "
+              f"See {output / 'report.md'}.")
     return int(bool(graph["folded_cycles"]["full"]))

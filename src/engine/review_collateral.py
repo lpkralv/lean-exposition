@@ -6,6 +6,9 @@ import re
 
 from review_history import encoded, publish, sha
 from run_pipeline import PipelineError, input_hash, read_record
+from text_match import AnchorResolver
+import quote_followup
+import review_settling as settling
 
 FEATURE = "collateral-check"
 INSTRUCTION = """Independently check the proposed freeze in manuscript.md against targets.json,
@@ -63,8 +66,9 @@ def dependent_blocks(blocks, changed):
     return seen
 
 
-def select_targets(baselines, candidate, rulings=None):
+def select_targets(baselines, candidate, rulings=None, *, run=None):
     from review_revision import block_alignment, manuscript_blocks, compare_statements
+    from reply_policy import decide, terminal_period_only
     after = manuscript_blocks(candidate)
     edited = set()
     targets = {}
@@ -90,6 +94,9 @@ def select_targets(baselines, candidate, rulings=None):
                 key = f"{version}/{left or '-'}:candidate/{right or '-'}"
                 target = dict(kind="edit", before=before[old] if left else "",
                               after=after[new] if right else "")
+                if run is not None and terminal_period_only(target["before"], target["after"]):
+                    decide(run, "collateral", "cosmetic", key, "Review the terminal period in the revised passage")
+                    continue
                 if left and rulings:
                     # A line binding gives the reader the ruling to inspect. It
                     # grants neither edit authority nor credit for resolving it.
@@ -104,28 +111,61 @@ def select_targets(baselines, candidate, rulings=None):
     return targets, comparisons
 
 
-def checker(state):
+def checker(state, writer=None, *, allow_hold=False):
     slots = state["slots"]
-    reviser = slots[state.get("reviser_slot", "journal-2")]["engine"]
+    from revisers import can_check, JOURNALS
+    if (writer or state.get("forced_reviser")) and all(name in slots for name in JOURNALS):
+        if slots["journal-1"]["engine"]["backend"] == slots["journal-2"]["engine"]["backend"]:
+            raise PipelineError("Independent repair checking requires different journal backends")
+    writers = writer or state.get("reviser_slot", "journal-2")
+    if isinstance(writers, str):
+        writers = [writers]
     order = ["adversarial-2", *sorted(slots)]
-    return next((slot for slot in order if slots[slot]["engine"]["backend"] != reviser["backend"]), order[0])
+    for slot in order:
+        if slot in slots and can_check(state, slots[slot]["engine"], writers):
+            return slot
+    if allow_hold and len(writers) > 1:
+        # A bad assignment is still fatal, even inside a joint repair.
+        for slot in writers:
+            checker(state, slot)
+        return None
+    if writer or state.get("forced_reviser"):
+        raise PipelineError("No independent family and backend for repair writers")
+    return order[0]  # Legacy single-family panel, independent session.
 
 
-def validate_rows(rows, targets, candidate):
-    if (not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows)
-            or sorted(str(row.get("id")) for row in rows) != sorted(targets)):
-        raise PipelineError("Collateral verdict must cover every target exactly once")
+def validate_rows(rows, targets, candidate, *, collect=False):
+    if not isinstance(rows, list) or not rows:
+        raise PipelineError("Collateral reply requires a list of verdicts")
+    indexed = {}
+    duplicates = set()
     for row in rows:
-        target = targets[row["id"]]
+        key = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or key not in targets:
+            continue
+        if key in indexed:
+            duplicates.add(key)
+        indexed[key] = row
+    if not indexed:
+        raise PipelineError("Collateral reply does not contain verdicts for this task")
+    rejected = {}
+    for key, target in targets.items():
+        row = indexed.get(key)
+        if key in duplicates or row is None:
+            rejected[key] = f"Missing or duplicate collateral verdict for {key}"
+            continue
         passage = target.get("after") or target.get("before") or candidate
-        if not passage.strip():
-            passage = candidate
         anchor = row.get("anchor")
         if (row.get("status") not in ("supported", "failed", "unknown")
-                or not isinstance(row.get("reason"), str) or not row["reason"].strip()
-                or not isinstance(anchor, str) or not anchor.strip()
-                or anchor not in passage):
-            raise PipelineError(f"Invalid or unanchored collateral verdict for {row['id']}")
+                or not isinstance(row.get("reason"), str) or not row["reason"].strip()):
+            rejected[key] = f"Invalid collateral verdict for {key}"
+            continue
+        matcher = AnchorResolver(passage if passage.strip() else candidate)
+        if not matcher.matches(anchor):
+            rejected[key] = matcher.diagnostic(key, anchor, label="unanchored collateral verdict")
+    if not collect:
+        quote_followup.require_quotes(rejected)
+    return rejected
 
 
 def revision_targets(directory, parent, candidate):
@@ -163,7 +203,8 @@ def revision_targets(directory, parent, candidate):
 
 
 def check_candidate(directory, state, inputs, hashes, attempts, generated):
-    from review_revision import editorial, round_rulings
+    from run_pipeline import CONCORDANCE
+
     if attempts is None:
         raise PipelineError("Collateral check requires a budgeted independent reader")
     candidate = (inputs / "manuscript.md").read_bytes()
@@ -181,17 +222,33 @@ def check_candidate(directory, state, inputs, hashes, attempts, generated):
         files[f"{base.name}/ADJUDICATION.md"] = base / "ADJUDICATION.md"
         if (base / "disposition.json").exists():
             files[f"{base.name}/disposition.json"] = base / "disposition.json"
-        rulings[base.name] = round_rulings(read_record(base / "adjudicate/result.json")["result"], version)
+        rulings[base.name] = settling.rules(base)
     for name in state["hashes"]:
-        if name.startswith("evidence/") and state["hashes"][name] != hashes.get(name):
+        if (name.startswith("evidence/") or name == CONCORDANCE) and state["hashes"][name] != hashes.get(name):
             path = directory / "inputs" / name
             if input_hash(path, "parent evidence") != state["hashes"][name]:
                 raise PipelineError(f"Changed parent evidence: {name}")
             files[f"parent/{name}"] = path
-    targets, comparisons = select_targets(baselines, text, rulings)
+    from reply_policy import run_for
+    targets, comparisons = select_targets(baselines, text, rulings, run=run_for(attempts))
     if generated:
         targets.update(revision_targets(directory, baselines[directory.name], text))
-    reader = checker(state)
+    # Collateral readers still check every change for regressions. Their
+    # whole-manuscript verdicts cannot sign off on a jointly written finding.
+    if held := state.get("repair_holds"):
+        targets["collateral"]["open_repair_holds"] = held
+    writers = state.get("repair_writers", [])
+    readers = list(dict.fromkeys(checker(state, writer) for writer in writers)) or [checker(state)]
+    pins = [_check_targets(directory, state, inputs, hashes, attempts, generated, candidate, text,
+                           files.copy(), targets, comparisons, reader) for reader in readers]
+    if len(pins) > 1:
+        pins[0]["additional"] = pins[1:]
+    return pins[0]
+
+
+def _check_targets(directory, state, inputs, hashes, attempts, generated, candidate, text,
+                   files, targets, comparisons, reader):
+    from review_revision import editorial
     packet = dict(targets=targets, statements=comparisons, origin="revision" if generated else "external",
                   parent_receipt=input_hash(directory / "round.json", "parent round"), hashes=hashes,
                   workflow=state["review_workflow"], credits_heading=state["credits_heading"], reader=reader,
@@ -215,12 +272,41 @@ def check_candidate(directory, state, inputs, hashes, attempts, generated):
             files[name] = saved
     files.update({"targets.json": folder / "targets.json", "manuscript.md": folder / "candidate.md"})
 
+    from run_pipeline import CONCORDANCE
+    editorial_state = state
+    if CONCORDANCE in hashes:
+        editorial_state = dict(state, hashes=state["hashes"] | {CONCORDANCE: hashes[CONCORDANCE]})
+
     def validate(rows):
-        validate_rows(rows, targets, text)
+        validate_rows(rows, targets, text, collect=True)
 
     try:
-        rows = editorial(directory, state, attempts, stage, reader, INSTRUCTION, files, validate,
+        rows = editorial(directory, editorial_state, attempts, stage, reader, INSTRUCTION, files, validate,
                          {"id", "status", "reason", "anchor"})
+        rejected = validate_rows(rows, targets, text, collect=True)
+
+        def followup(path, ids):
+            subset = {key: targets[key] for key in ids}
+            corrected = editorial(
+                directory, editorial_state, attempts, stage + "-quote-followup", reader,
+                INSTRUCTION + "\nReturn verdicts only for the IDs in quote-failures.json. "
+                "Each entry gives the submitted anchor and nearest staged span.",
+                files | {path.name: path}, lambda data: validate_rows(data, subset, text, collect=True),
+                {"id", "status", "reason", "anchor"}, allow_retry=False)
+            remaining = validate_rows(corrected, subset, text, collect=True)
+            return bound_rows(corrected, subset, remaining)
+
+        def bound_rows(rows, expected, rejected):
+            return {row["id"]: row for row in rows if isinstance(row, dict)
+                    and isinstance(row.get("id"), str) and row["id"] in expected and row["id"] not in rejected}
+
+        accepted = bound_rows(rows, targets, rejected)
+        corrected = quote_followup.resolve(directory, stage, accepted, rejected, followup, attempts=attempts)
+        from reply_policy import decide, run_for
+        for key in rejected.keys() - corrected.keys():
+            decide(run_for(attempts), stage, "item", key, rejected[key], exhausted=True)
+        order = list(accepted) if not rejected else list(targets)
+        rows = [corrected.get(key, dict(id=key, status="unknown", reason=rejected.get(key))) for key in order]
     except PipelineError as error:
         publish(directory, folder / "hold.json", encoded(dict(candidate_sha256=sha(candidate), reason=str(error))))
         raise
@@ -236,13 +322,29 @@ def check_candidate(directory, state, inputs, hashes, attempts, generated):
     if read_record(receipt)["packet"]["inputs"] != expected:
         raise PipelineError("Collateral verdict covers different evidence")
     (folder / "hold.json").unlink(missing_ok=True)
-    return dict(packet=key, result_sha256=input_hash(receipt, "collateral verdict"),
-                manuscript_sha256=sha(candidate))
+    result = dict(packet=key, result_sha256=input_hash(receipt, "collateral verdict"),
+                  manuscript_sha256=sha(candidate))
+    if rejected:
+        path = directory / (stage + "-quote-followup") / "result.json"
+        result["quote_followup_sha256"] = input_hash(path, "collateral quote follow-up")
+    return result
 
 
 def verified_receipts(directory, state):
     """Bind the dispatched verdict and both content-addressed inputs to disposition."""
     pin = state.get("collateral_check", {})
+    pins = [pin, *pin.get("additional", [])]
+    writers = state.get("repair_writers", [])
+    readers = list(dict.fromkeys(checker(state, writer) for writer in writers))
+    if readers and len(pins) != len(readers):
+        raise PipelineError("Incomplete independent collateral checks")
+    files = []
+    for n, receipt in enumerate(pins):
+        files.extend(_verified_pin(directory, state, receipt, readers[n] if readers else None))
+    return files
+
+
+def _verified_pin(directory, state, pin, reader):
     key = pin.get("packet", "")
     if not re.fullmatch(r"[0-9a-f]{64}", key) or pin.get("manuscript_sha256") != state["manuscript_sha256"]:
         raise PipelineError("Missing or mismatched pre-freeze collateral check")
@@ -252,4 +354,19 @@ def verified_receipts(directory, state):
     for name, digest in expected.items():
         if input_hash(folder / name, "collateral check") != digest:
             raise PipelineError(f"Changed pre-freeze collateral check: {folder / name}")
-    return [folder / name for name in expected]
+    if held := state.get("repair_holds"):
+        target = read_record(folder / "targets.json")["targets"]["collateral"]
+        if target.get("open_repair_holds") != held:
+            raise PipelineError("Collateral packet differs from open repair holds")
+    if reader and read_record(folder / "result.json")["packet"]["engine"] != state["slots"][reader]["engine"]:
+        raise PipelineError("Wrong collateral reader for repair writer")
+    files = [folder / name for name in expected]
+    if "quote_followup_sha256" in pin:
+        path = folder.with_name(folder.name + "-quote-followup") / "result.json"
+        if input_hash(path, "collateral quote follow-up") != pin["quote_followup_sha256"]:
+            raise PipelineError(f"Changed pre-freeze collateral follow-up: {path}")
+        expected_reader = reader or read_record(folder / "targets.json").get("reader")
+        if expected_reader and read_record(path)["packet"]["engine"] != state["slots"][expected_reader]["engine"]:
+            raise PipelineError("Wrong collateral quote follow-up reader")
+        files.append(path)
+    return files

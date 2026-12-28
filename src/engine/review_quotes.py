@@ -1,6 +1,7 @@
 """Locate reader quotations while retaining coordinates in the frozen manuscript."""
 
 import re
+from text_match import AnchorResolver
 
 
 QUOTES = str.maketrans("‘’“”", "''\"\"")
@@ -99,7 +100,7 @@ def quote_too_short(quote):
     return nonspace_length(quote) < 12
 
 
-def quote_regions(lines, line, quote, *, reject_ambiguous=False):
+def quote_regions(lines, line, quote, *, reject_ambiguous=False, tolerant=True):
     """Map a unique quote to (1-based line, start, end) within two lines."""
     if quote_too_short(quote) or not 1 <= line <= len(lines):
         return []
@@ -111,7 +112,13 @@ def quote_regions(lines, line, quote, *, reject_ambiguous=False):
         return []
     try:
         spans = unique_segments(text, [full])
-        if not spans:
+        if not spans and tolerant:
+            matches = [(start, end) for start, end in AnchorResolver(text).matches(full)
+                       if has_token_boundaries(text, start, end, "")]
+            if len(matches) > 1:
+                raise AmbiguousQuote("ambiguous manuscript quote")
+            spans = matches
+        if not spans and (not tolerant or re.search(r"\.\.\.|…", full)):
             parts = [p.strip() for p in re.split(r"\.\.\.|…", full) if p.strip()]
             if not parts:
                 return []
@@ -142,7 +149,7 @@ LOCATION = re.compile(r"\b(?:lines?\s+|l\.\s*)(\d+)\b", re.I)
 QUOTED = re.compile(r'“([^”]+)”|"([^"]+)"|‘(.+?)’|\x27(.+?)\x27')
 
 
-def annotate_reader_quote(finding, lines):
+def annotate_reader_quote(finding, lines, *, tolerant=True):
     observation = finding["observation"]
     location = LOCATION.search(observation)
     if location and (quoted := QUOTED.search(observation, location.end())):
@@ -155,4 +162,4 @@ def annotate_reader_quote(finding, lines):
         if quote_too_short(quote):
             finding["quote_too_short"] = True
         else:
-            finding["quote_unmatched"] = not bool(quote_regions(lines, line, quote))
+            finding["quote_unmatched"] = not bool(quote_regions(lines, line, quote, tolerant=tolerant))

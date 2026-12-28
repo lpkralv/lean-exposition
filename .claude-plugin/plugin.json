@@ -1,8 +1,18 @@
 {
   "name": "lean-exposition",
-  "description": "Explain, review and package a Lean 4 proof as a credited Markdown exposition. Follow the example in examples/triangular/.",
+  "description": "Turn a Lean 4 proof into a readable mathematical explanation. Estimate model usage, draft the argument, check it against the proof and export a reviewed copy.",
   "version": "1.0.0",
   "license": "MIT",
   "repository": "https://github.com/lpkralv/lean-exposition",
-  "keywords": ["lean", "lean4", "mathlib", "exposition", "proof"]
+  "keywords": [
+    "lean",
+    "lean4",
+    "mathlib",
+    "exposition",
+    "proof"
+  ],
+  "author": {
+    "name": "Louis P. Slothouber",
+    "url": "https://github.com/lpkralv"
+  }
 }

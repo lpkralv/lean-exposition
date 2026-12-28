@@ -153,8 +153,8 @@ def test_claude_command_limits_tools_to_step_needs(tmp_path):
         "--output-format", "json", "--verbose", "--no-session-persistence",
         "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
         "--disable-slash-commands", "--permission-mode", "dontAsk",
-        "--tools", "Read,Grep,Glob,Bash,Edit,Write,WebSearch,WebFetch",
-        "--allowedTools", f"Read,Grep,Glob,Bash(rg *),Bash(jq *),Bash(sed *),Bash(cat *),Edit(/{tmp_path}/**),WebSearch,WebFetch",
+        "--tools", "Read,Grep,Glob,Edit,Write,WebSearch,WebFetch",
+        "--allowedTools", f"Read,Grep,Glob,Edit(/{tmp_path}/**),WebSearch,WebFetch",
         "--settings",
     ]
     settings = json.loads(command[-1])
@@ -163,12 +163,12 @@ def test_claude_command_limits_tools_to_step_needs(tmp_path):
     assert settings["permissions"]["deny"] == [f"Edit(/{archive}/**)"]
 
     readonly = claude_command(replace(job, step="audit", write=False), [archive], [])
-    assert readonly[readonly.index("--tools") + 1] == "Read,Grep,Glob,Bash"
+    assert readonly[readonly.index("--tools") + 1] == "Read,Grep,Glob"
     assert json.loads(readonly[-1])["sandbox"]["filesystem"] == {
         "denyRead": [str(archive)], "denyWrite": [str(tmp_path)],
     }
     build = claude_command(replace(job, step="build-and-plan"), [], [archive])
-    assert build[build.index("--allowedTools") + 1] == f"Read,Grep,Glob,Bash,Edit(/{tmp_path}/**)"
+    assert build[build.index("--allowedTools") + 1] == f"Read,Grep,Glob,Edit(/{tmp_path}/**)"
 
 
 def test_claude_refuses_anthropic_key_before_launch(tmp_path, monkeypatch):

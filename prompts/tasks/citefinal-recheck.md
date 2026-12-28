@@ -1,6 +1,6 @@
 # Mathematical recheck after final citations
 
-Work read-only in {{folder}}. Read only `citefinal-recheck.diff`, `units4.json`, and the source evidence in `citations-final.md`. Do not use the web. The diff compares the gated assembly with the citation-checked version. Lines marked `-` and `+` show removed and added text, and unmarked lines give context from affected paragraphs. A literal `\n` denotes a line break within an excerpt.
+Work read-only in {{folder}}. Read only `citefinal-recheck.diff`, `units4.json`{{recheck_concordance}}, and the source evidence in `citations-final.md`. Do not use the web. The diff compares the gated assembly with the citation-checked version. Lines marked `-` and `+` show removed and added text, and unmarked lines give context from affected paragraphs. A literal `\n` denotes a line break within an excerpt.
 
 Flag mathematical claims about this proof that the Lean units contradict or do not support. Check for changes to the statement, assumptions, quantifiers, proof steps, definitions, and dependencies, including gaps introduced by deletions. Accept descriptions of cited works that the quoted source evidence supports. Flag a description of a cited work only when neither the quoted source evidence nor the Lean units support it.
 

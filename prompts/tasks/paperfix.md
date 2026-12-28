@@ -10,4 +10,4 @@ Leave minor findings outside the editable areas for the recheck; do not change m
 
 Keep each citation and its descriptive label exactly where the source has it. Preserve the citation syntax and surrounding punctuation. Never move a citation across a full stop.
 
-Ground the abstract and POSTING.md in facts.md and the assembly. Preserve every verification status line from facts.md in both abstracts and the POSTING.md Provenance field, including Root build, Root axiom check, and Route axiom check. The runner handles layout and packages the compiled PDF.
+Ground the abstract and POSTING.md in facts.md and the assembly. Keep build verification statuses out of both abstracts. Leave the proof-checking disclosure in the closing Sources and checking section. It speaks of “a proof assistant” and omits the names of the system and its axioms. The runner handles layout and packages the compiled PDF.

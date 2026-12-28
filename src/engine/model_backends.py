@@ -58,10 +58,8 @@ def run_codex(job, blocked_paths=None, readonly_paths=(), *, env=None):
 
 
 def claude_command(job, blocked_paths, readonly_paths):
-    tools = ["Read", "Grep", "Glob", "Bash"]
-    allowed = ["Read", "Grep", "Glob"]
-    allowed += (["Bash"] if job.step == "build-and-plan"
-                else [f"Bash({program} *)" for program in ("rg", "jq", "sed", "cat")])
+    tools = ["Read", "Grep", "Glob"]
+    allowed = tools.copy()
     if job.write:
         tools += ["Edit", "Write"]
         allowed += ["Edit(/" + str(job.cwd) + "/**)"]
@@ -100,7 +98,12 @@ def claude_command(job, blocked_paths, readonly_paths):
 def run_claude(job, blocked_paths, readonly_paths, *, env=None):
     if env is None:
         env = claude_login(job.cwd, job.name, job.engine.refuse_api_key)
-    return run_command(job, claude_command(job, blocked_paths, readonly_paths), read_prompt=True, env=env)
+    from packet_prompt import read_packet
+
+    prompt = job.task.read_text(encoding="utf-8")
+    with read_packet(job.cwd, prompt) as view:
+        return run_command(job, claude_command(job, blocked_paths, readonly_paths), read_prompt=True, env=env,
+                           prompt_bytes=view.prompt.encode() if view.prompt != prompt else None)
 
 
 def run_template(job):
@@ -115,7 +118,11 @@ def run_template(job):
     return run_command(job, template_command(job.engine.command, values), env=environment)
 
 
-def run_command(job, command, *, read_prompt=False, env=None, output=None):
+def run_command(job, command, *, read_prompt=False, env=None, output=None, prompt_bytes=None):
+    if prompt_bytes is not None:
+        with (output or job.log).open("w", encoding="utf-8") as log:
+            return subprocess.run(command, cwd=job.cwd, input=prompt_bytes, stdout=log, stderr=subprocess.STDOUT,
+                                  env=env, timeout=TIMEOUT, check=False).returncode
     with ((output or job.log).open("w", encoding="utf-8") as log,
           open(job.task if read_prompt else os.devnull, "rb") as stdin):
         return subprocess.run(command, cwd=job.cwd, stdin=stdin, stdout=log, stderr=subprocess.STDOUT,

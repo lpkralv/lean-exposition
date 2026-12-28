@@ -13,7 +13,9 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from run_pipeline import PipelineError, RunPaused
+from text_match import AnchorResolver
+
+from run_pipeline import PipelineError, RunPaused, read_record
 
 
 ACTIVE = ContextVar("review_history", default=None)
@@ -70,10 +72,12 @@ def encoded(value):
 
 def editorial_step(state):
     step = f"release-v{state['version']}"
+    if citation_pass := state.get("reader_citation_pass"):
+        step += "-citations-" + citation_pass
     return step + "-evidence-" + state["evidence_generation"] if "evidence_generation" in state else step
 
 
-def workflow(features=("review-history",), owner_digest=None, max_rounds=None):
+def workflow(features=("review-history",), owner_digest=None, max_rounds=None, *, settling=False, accept_limitations=False, convergence=False):
     if "review-history" in features:
         templates = dict(notes=NOTES, summary=SUMMARY, reader=HANDOFF, whole_finding=WHOLE, reconcile=RECONCILE)
         manifest = dict(schema=1, features=["review-history"], ledger=1, events=1, anchors=1,
@@ -110,11 +114,21 @@ def workflow(features=("review-history",), owner_digest=None, max_rounds=None):
         if type(max_rounds) != int or max_rounds < 1:
             raise PipelineError("Invalid review round limit")
         manifest["max_rounds"] = max_rounds
+    if convergence:
+        manifest["convergence"] = 1
+    if settling:
+        manifest["settling_policy"] = 7
+    if accept_limitations:
+        manifest["accept_limitations"] = 1
     return manifest
 
 
 def has_history(record):
     return "review-history" in record.get("review_workflow", {}).get("features", [])
+
+
+def converging(record):
+    return record.get("review_workflow", {}).get("convergence") == 1
 
 
 def packet_identity(state):
@@ -157,6 +171,117 @@ def seal(run, plan):
     publish(run, run / "review-history/workflow.json", encoded(plan["review_workflow"]), immutable=True)
 
 
+def redraft_boundary(run):
+    history = contained(run, run / "draft-review-history")
+    archives = sorted(history.glob("*/release-review/redraft.json"))
+    return json.loads(archives[-1].read_bytes()) if archives else {}
+
+
+CARRIED_REVIEW = "carried-review.md"
+CARRIED_HEADING = "Carried over: check whether the new draft still has this"
+
+
+def redraft_findings(run, plan):
+    from review_parking import evidence_root
+    from review_revision import checked_disposition
+    from review_settling import rules
+
+    root = evidence_root(run / "release-review", plan)
+    rounds = sorted((p.parent for p in root.glob("v*/round.json") if p.parent.name[1:].isdecimal()),
+                    key=lambda folder: int(folder.name[1:]))
+    current = checked_disposition(root)
+    if current is None:
+        current = next((record for folder in reversed(rounds)
+                        if (record := read_record(folder / "disposition.json"))), {})
+    version = current.get("version", 0)
+    blockers = current.get("blockers", [])
+    open_issues = {}
+    closed = set()
+    for issue in current.get("issues", {}).values():
+        if issue["state"] == "open":
+            open_issues.update(dict.fromkeys(issue["ids"], issue))
+        elif issue["state"] == "closed":
+            closed.update(issue["ids"])
+    blocked = {row.partition(": ")[0] for row in blockers}
+    blocked.update(row.split(":", 1)[1].strip() for row in blockers
+                   if row.startswith("Contested mathematics: "))
+    selected = {row["id"] for row in current.get("obligations", []) if row.get("category") == "A"}
+    for issue in open_issues.values():
+        selected.update(issue.get("mathematical_ids", []))
+    originals, decisions, unfinished = {}, {}, set()
+    for directory in rounds:
+        number = int(directory.name[1:])
+        state = read_record(directory / "round.json")
+        originals.update(read_record(directory / "findings.json"))
+        for row in rules(directory):
+            active = row["id"] in blocked or (number > version and row["decision"] in {"accept", "partly"})
+            if (active and row.get("classification") == "mathematical-error") or (
+                    row.get("contested") and (active or number > version)):
+                selected.add(row["id"])
+        disposition = current if number == version else read_record(directory / "disposition.json")
+        rulings = (*state.get("candidate_rulings", []), *disposition.get("owner_rulings", []))
+        decisions.update((row["id"], row) for row in rulings)
+        if number > version:
+            unfinished.update(row["id"] for row in rulings)
+
+    required = {key: row["reason"] for key, row in decisions.items() if row["decision"] == "require-fix"
+                and (key in unfinished or key not in closed and (key in blocked or key in open_issues))}
+    rows = list(redraft_boundary(run).get("findings", ())) if not version else []
+    seen = set()
+    for key in sorted(selected | required.keys()):
+        issue = open_issues.get(key, {})
+        # A panel may have reported the same mathematical issue more than once.
+        aliases = tuple(issue.get("ids", (key,)))
+        if aliases in seen and key not in required:
+            continue
+        seen.add(aliases)
+        report = originals.get(key, {})
+        claim = issue.get("claim") or report.get("observation") or next(
+            (row.partition(": ")[2] for row in blockers if row.startswith(key + ": ")), "")
+        if report.get("carried_review") and not version:
+            # Without a completed assessment, the original rows are still open.
+            continue
+        if claim or key in required:
+            rows.append(dict(id=key, claim=claim, passage=issue.get("passage", ""), mathematical=key in selected,
+                             require_fix=required.get(key, "")))
+    return rows
+
+
+def carried_review_text(rows):
+    lines = [f"# {CARRIED_HEADING}"]
+    for row in rows:
+        lines.append(f"- {row['id']}: {' '.join(row['claim'].split())}")
+        if row["passage"]:
+            lines.append("  Earlier passage: " + " ".join(row["passage"].split()))
+        if row["require_fix"]:
+            lines.append("  Owner require-fix ruling: " + " ".join(row["require_fix"].split()))
+    return "\n".join(lines) + "\n"
+
+
+def archive_review_for_redraft(run, attempts, *, findings=None):
+    root = contained(run, run / "release-review")
+    if not (root / "v1/round.json").is_file():
+        return
+    session = ACTIVE.get()
+    event_count = (len(session.events) if session and session.run == run
+                   else len(list((run / "review-history/events").glob("*.json"))))
+    history = contained(run, run / "draft-review-history")
+    number = max((int(path.name) for path in history.glob("*") if path.name.isdecimal()), default=0) + 1
+    destination = contained(run, history / f"{number:06d}")
+    destination.mkdir(parents=True)
+    cutoff = max((row["id"] for row in attempts.all_records()), default=0)
+    if findings is None:
+        findings = redraft_findings(run, read_record(run / "plan.json"))
+    publish(run, root / "redraft.json", encoded(dict(events=event_count, attempts=cutoff, findings=findings)))
+    root.rename(destination / "release-review")
+    for name in ("STOP.md", "ISSUES.md", "SUMMARY.md", "NOTES.md", "findings-ledger.json", "auto/gate",
+                 *(p.name for p in run.glob("review-evidence-*"))):
+        path = contained(run, run / name)
+        if path.exists():
+            path.rename(destination / path.name)
+    publish(run, run / "STOP.md", b"# Drafting resumed\n\nPrevious review archived. The new draft starts at review round 1.\n")
+
+
 def validate(run, plan, *, shadow=False):
     if plan.get("history_shadow") and not shadow:
         raise PipelineError("Offline history shadow. Continue work in the original run.")
@@ -166,7 +291,10 @@ def validate(run, plan, *, shadow=False):
         features = manifest.get("features") if isinstance(manifest, dict) else None
         if not isinstance(features, list) or not features or not all(isinstance(f, str) for f in features):
             raise PipelineError("Invalid review workflow features")
-        expected = workflow(features, manifest.get("initial_decisions"), manifest.get("max_rounds"))
+        expected = workflow(features, manifest.get("initial_decisions"), manifest.get("max_rounds"),
+                            settling=plan.get("settling_policy") == 7,
+                            accept_limitations=manifest.get("accept_limitations") == 1,
+                            convergence=converging(plan))
         if encoded(manifest) != encoded(expected) or not pin.exists() or pin.read_bytes() != encoded(manifest):
             raise PipelineError("Missing, changed or unsupported review workflow. Create a new plan.")
         import owner_decisions as owner
@@ -183,6 +311,8 @@ def validate(run, plan, *, shadow=False):
                 continue
             if frozen.get("review_workflow") != manifest:
                 raise PipelineError("Round workflow differs from plan")
+            if frozen.get("release_layout") != plan.get("release_layout"):
+                raise PipelineError("Round layout policy differs from plan")
             if current is not None:
                 digest = frozen.get("owner_decisions")
                 if digest != current:
@@ -312,8 +442,14 @@ class History:
         self.keys.add(event["key"])
         self.previous = digest
 
+    def active_events(self):
+        return self.events[redraft_boundary(self.run).get("events", 0):]
+
     def emit(self, version, stage, evidence, data, *, identity=None):
-        key = sha(encoded([self.run.name, version, stage, identity if identity is not None else evidence]))
+        binding = [self.run.name, version, stage, identity if identity is not None else evidence]
+        if boundary := redraft_boundary(self.run):
+            binding.append(boundary["events"])
+        key = sha(encoded(binding))
         if key in self.keys:
             return
         for name, content_hash in evidence.items():
@@ -408,13 +544,15 @@ class History:
                 self.rebind(directory, state, doc)
             self.readers(directory, state, doc)
             self.editorial(directory, state, doc)
-        prior_versions = {e["version"] for e in self.events if e["stage"] == "freeze"}
+        prior_versions = {e["version"] for e in self.active_events() if e["stage"] == "freeze"}
         if prior_versions != {int(p.parent.name[1:]) for p in rounds}:
             raise PipelineError("Previously frozen review round is missing")
         self.render()
 
     def rebind(self, directory, state, doc):
-        prior = [e for e in self.events if e["version"] < doc.version and e["stage"] not in ("invocation", "invocation-start")]
+        import revisers
+        prior = [e for e in self.active_events() if e["version"] < doc.version
+                 and e["stage"] not in ("invocation", "invocation-start")]
         stamp = (prior[-1]["key"], dict(state["hashes"]))
         if self.checked_rebindings.get(directory) == stamp:
             return
@@ -444,7 +582,9 @@ class History:
                           if not name.startswith("briefs/"))
             cited = "evidence/citation-verification.json"
             matches = matches and dependencies.get(cited) == state["hashes"].get(cited)
-            if authenticated and same and matches and not changed:
+            writers = revisers.writers_for(state, key)
+            if (authenticated and same and matches and not changed
+                    and revisers.can_check(state, closure["signer"], writers)):
                 rows[key] = dict(status=issue["status"], anchor=anchor, closure=closure, dependencies=dependencies)
                 refs.update(evidence)
         if rows:
@@ -452,7 +592,7 @@ class History:
         self.checked_rebindings[directory] = stamp
 
     def readers(self, directory, state, doc):
-        from release_review import reader_packet, report_findings, report_matches_manuscript
+        from release_review import archived_reader_identity, reader_packet, report_findings, report_matches_manuscript
         from review_prompt import enabled as stable_prefixes
         from review_replies import matches_manifest
         from review_quotes import annotate_reader_quote
@@ -485,9 +625,11 @@ class History:
                     saved = json.loads(manifest.read_bytes())
                     if stable_prefixes(state):
                         packet, files, _ = reader_packet(name, directory, state)
+                        packet = archived_reader_identity(packet, files, state, name, saved.get("packet", {}).get("prompt"),
+                                                          retry=attempts[-1]["kind"] == "retry")
                         from review_parking import reader_step
                         step = reader_step(state)
-                        if matches_manifest(saved, self.run.name, f"{step}/{name}", attempt, packet, files):
+                        if packet and matches_manifest(saved, self.run.name, f"{step}/{name}", attempt, packet, files):
                             binding = "manifest-verified"
                     elif (saved.get("run") == self.run.name and saved.get("attempt") == attempt
                             and saved.get("dispatch_inputs") == state["hashes"]
@@ -508,7 +650,9 @@ class History:
         from review_revision import protected_findings, round_rulings
         paths = ["adjudicate/result.json", "scope-check/result.json", "revise/result.json",
                  "scope-check-retry/result.json", "revise-retry/result.json", "revise/outcome.json",
-                 "statements.json", "delta/result.json"]
+                 "statements.json", "delta/result.json", "delta-additional/result.json"]
+        paths += [f"{stage}-quote-followup/result.json" for stage in
+                  ("adjudicate", "scope-check", "scope-check-retry", "delta")]
         paths.extend(str(p.relative_to(directory)) for p in sorted(directory.glob("qualifications-*/result.json")))
         paths.append("disposition.json")
         for name in paths:
@@ -541,7 +685,7 @@ class History:
                             and m.get("attempt") == attempt and m.get("packet") == packet and m.get("run") == self.run.name
                             and m.get("job") == f"{editorial_step(state)}/{stage}"):
                         data["binding"] = "manifest-verified"
-            if stage == "delta" or stage.startswith("qualifications-"):
+            if stage in ("delta", "delta-additional") or stage.startswith("qualifications-"):
                 proposals = {}
                 if stage.startswith("qualifications-"):
                     proposals = {r["id"]: r["quote"] for r in json.JSONDecoder().raw_decode(
@@ -549,16 +693,18 @@ class History:
                 if stage == "delta" and RECONCILE in packet["prompt"]:
                     data["reconciliation_scope"] = json.JSONDecoder().raw_decode(
                         packet["prompt"].rsplit(RECONCILE, 1)[1])[0]
-                if stage == "delta" and WHOLE in packet["prompt"]:
+                if stage in ("delta", "delta-additional") and WHOLE in packet["prompt"]:
                     data["obligations"] = json.JSONDecoder().raw_decode(packet["prompt"].split(WHOLE, 1)[1])[0]
-                rows = data["result"]["findings"] if stage == "delta" else data["result"]
+                rows = data["result"]["findings"] if stage in ("delta", "delta-additional") else data["result"]
                 data["positive_anchors"] = {}
-                for row in rows:
-                    quote = proposals.get(row["id"]) or row.get("repair_quote")
-                    if isinstance(quote, str) and quote.strip() and doc.text.count(quote) == 1:
-                        line = len(doc.text[:doc.text.index(quote)].split("\n"))
-                        data["positive_anchors"][row["id"]] = doc.anchor(line, quote)
-            if stage == "adjudicate":
+                if rows:
+                    matcher = AnchorResolver(doc.text)
+                    for row in rows:
+                        quote = proposals.get(row["id"]) or row.get("repair_quote")
+                        if span := matcher.unique(quote):
+                            line = doc.text.count("\n", 0, span[0]) + 1
+                            data["positive_anchors"][row["id"]] = doc.anchor(line, doc.text[slice(*span)])
+            if stage in ("adjudicate", "adjudicate-quote-followup"):
                 index = directory / "findings.json"
                 refs.update(self.refs(index))
                 rows = round_rulings(data["result"], doc.version)
@@ -566,10 +712,12 @@ class History:
                 data["result"] = [dict(r, protected=r["id"] in protected,
                                        anchor=doc.anchor(r.get("line"), r.get("quote"))) for r in rows]
             if stage.startswith("scope-check"):
-                proposals = path.with_name("proposals.json")
+                proposals = directory / stage.removesuffix("-quote-followup") / "proposals.json"
                 if proposals.exists():
                     refs.update(self.refs(proposals))
                     data["proposals"] = json.loads(proposals.read_bytes())
+            if stage.endswith("-quote-followup"):
+                refs.update(self.refs(directory / stage.removesuffix("-quote-followup") / "quote-failures.json"))
             if stage == "disposition" and (directory.parent / "current.json").is_file():
                 current = json.loads(contained(self.run, directory.parent / "current.json").read_bytes())
                 if current.get("version") == doc.version:
@@ -579,7 +727,7 @@ class History:
             self.seen[path] = self.digest(path)
 
     def outcome(self, status, reason=""):
-        version = max((e["version"] for e in self.events), default=0)
+        version = max((e["version"] for e in self.active_events()), default=0)
         self.emit(version, "invocation", {}, dict(status=status, reason=reason), identity=self.invocation)
         self.render()
 
@@ -592,7 +740,8 @@ class History:
         return summary(load(self.run, digest))
 
     def render(self):
-        ledger = reduce_events(self.events, self.run.name)
+        active = self.active_events()
+        ledger = reduce_events(active, self.run.name)
         publish(self.run, self.run / "findings-ledger.json", encoded(ledger))
         action = shlex.join(["lean-exposition", "review" if ledger["version"] else "run",
                              self.run.name, "--state-dir", str(self.run.parent)])
@@ -601,7 +750,14 @@ class History:
         elif ledger["disposition"].get("status") == "held":
             from review_parking import would_park
             limit = self.plan.get("review_workflow", {}).get("max_rounds")
-            if would_park(ledger["disposition"]):
+            from run_pipeline import read_record
+            from review_settling import stalled
+            from review_parking import evidence_root
+            root = evidence_root(self.run / "release-review", self.plan)
+            if stalled(ledger["disposition"] | {"version": ledger["version"]},
+                       read_record(root / f"v{ledger['version']-1}/disposition.json"), root=root):
+                action = "Convergence stopped. Qualify named items, submit an explicit repair, or stop."
+            elif would_park(ledger["disposition"]):
                 action += " --retry-evidence"
                 if limit and ledger["version"] >= limit:
                     action = "Version limit reached. Stop here. For an owner-authorized same-byte evidence retry: " + action
@@ -612,22 +768,34 @@ class History:
                 action += " --revision FILE"
         elif ledger["disposition"].get("status") == "ready for owner":
             action = "Record the owner decision for these bytes before release export."
+        automatic = "auto" in shlex.split(self.command)[:3] and not self.shadow
+        if automatic:
+            action = "See STOP.md for the release status and any publication choices."
+        from release_review import reader_reply_summary
+        from review_parking import evidence_root
+        folder = evidence_root(self.run / "release-review", self.plan)
         summary = summary_text(ledger, self.events[-1]["budget"], action)
-        summary += self.decision_summary(ledger)
+        summary += reader_reply_summary(folder / f"v{ledger['version']}", relative_to=self.run)
+        if not automatic:
+            summary += self.decision_summary(ledger)
         latest = self.events[-1]
         if latest["stage"] == "invocation" and latest["data"]["status"] != "completed":
             summary += f"\nLast command {latest['data']['status']}: {latest['data']['reason']}\n"
+        from operational_issues import section
+        from run_pipeline import REQUIRED_EXPOSITION_ISSUE
+        summary += section(self.run, trigger=REQUIRED_EXPOSITION_ISSUE)
         publish(self.run, self.run / "SUMMARY.md", summary.encode())
-        from review_parking import evidence_root
-        folder = evidence_root(self.run / "release-review", self.plan)
-        for version in sorted({e["version"] for e in self.events if e["stage"] in ("disposition", "delta", "adjudicate")}):
+        for version in sorted({e["version"] for e in active if e["stage"] in ("disposition", "delta", "adjudicate")}):
             if version == ledger["version"] and not ledger["disposition"]:
                 continue
-            boundary = max(i for i, e in enumerate(self.events) if e["version"] == version
+            boundary = max(i for i, e in enumerate(active) if e["version"] == version
                            and e["stage"] not in ("invocation", "invocation-start", "export"))
-            events = [e for e in self.events[:boundary+1] if e["version"] <= version]
+            events = [e for e in active[:boundary+1] if e["version"] <= version]
             old = reduce_events(events, self.run.name)
-            archived = summary_text(old, events[-1]["budget"], action) + self.decision_summary(old)
+            archived = summary_text(old, events[-1]["budget"], action)
+            archived += reader_reply_summary(folder / f"v{version}", relative_to=folder / f"v{version}")
+            if not automatic:
+                archived += self.decision_summary(old)
             publish(self.run, folder / f"v{version}/SUMMARY.md", archived.encode())
         changes = {}
         for key, row in ledger["issues"].items():
@@ -639,12 +807,12 @@ class History:
                         labels.setdefault(label, []).append(key)
         entries = []
         starts = {}
-        for event in self.events:
+        for event in active:
             stage, data = event["stage"], event["data"]
             ids = list(data.get("rows", {}))
             if stage == "adjudicate":
                 ids = [f"{r['id']} ({r['decision']})" for r in data["result"]]
-            if stage == "delta":
+            if stage in ("delta", "delta-additional"):
                 ids = [r["id"] for r in data["result"]["findings"]]
             if stage == "citations":
                 ids = list(data["holds"])
@@ -681,15 +849,18 @@ def closure_authority(issue, data, verdict, anchor, document, stage):
             or anchor.get("binding") != "located" or ruling.get("anchor", {}).get("binding") != "located"
             or any(inputs.get(k) != v for k, v in document["dependencies"].items() if not k.startswith("briefs/"))):
         return None
+    authors = document.get("repair_writers", [document.get("reviser_slot", "journal-2")])
+    writers = document.get("finding_writers", {}).get(verdict["id"], authors)
+    revisers = [document["assignments"].get(slot) for slot in writers]
+    if not revisers or not all(r and different_model(actor, r) for r in revisers):
+        return None
     if stage.startswith("qualifications-"):
         if verdict.get("confirmed") is True and ruling["decision"] == "qualification" and ruling["quote"] == anchor["quote"]:
             return "qualified", "verbatim qualification"
         return None
-    # Wording can be checked against the complete frozen manuscript. Prose-to-Lean
-    # and external-source dependency receipts require more than a manuscript quote.
-    reviser = document["assignments"].get(document.get("reviser_slot", "journal-2"))
+    # Only wording can be checked against a manuscript quote alone.
     result = data["result"]
-    if (issue["category"] == "C" and reviser and different_model(actor, reviser)
+    if (issue["category"] == "C"
             and ruling["decision"] in ("accept", "partly") and verdict.get("resolved") is True
             and verdict.get("qualification") is None and ruling["anchor"]["document_sha256"] != anchor["document_sha256"]
             and data.get("obligations", {}).get(verdict["id"]) == issue["observation"]
@@ -755,6 +926,7 @@ def reduce_events(events, run):
         r["dependencies"] = "unknown"
         r["history"].append(dict(receipt, invalidation=reason))
 
+    primary_deltas = {}
     # Imports or crash reconciliation may append a parent receipt later. Apply
     # parents first and keep the committed sequence within each version.
     for e in sorted(events, key=lambda event: event["version"]):
@@ -796,7 +968,7 @@ def reduce_events(events, run):
                 r = issue(key, stage)
                 r.update(observation=reason, category="unknown")
                 r["history"].append(receipt)
-        elif stage == "adjudicate":
+        elif stage in ("adjudicate", "adjudicate-quote-followup"):
             for row in result:
                 r = issue(row["id"], stage)
                 r["status"] = "open"
@@ -821,7 +993,12 @@ def reduce_events(events, run):
         elif stage.startswith("scope-check"):
             verdicts = {row["id"]: row for row in result}
             for p in data.get("proposals", []):
-                issue(p["ruling"]["id"], stage)["history"].append(dict(receipt, proposal=p, verdict=verdicts.get(p["id"])))
+                if not stage.endswith("-quote-followup") or p["id"] in verdicts:
+                    issue(p["ruling"]["id"], stage)["history"].append(dict(receipt, proposal=p, verdict=verdicts.get(p["id"])))
+        elif stage == "delta-quote-followup":
+            for row in result:
+                r = issue(row["id"], stage)
+                r["history"].append(dict(receipt, verdict=row, actor=data.get("actor"), binding=data.get("binding")))
         elif stage in ("revise", "revise-retry") and isinstance(result, list):
             for edit in result:
                 if isinstance(edit, dict) and isinstance(edit.get("id"), str):
@@ -836,13 +1013,20 @@ def reduce_events(events, run):
                 issue(edit.get("ruling") or f"v{v}/revision/{edit['target']}", stage)["history"].append(dict(receipt, rejected=edit))
         elif stage == "statements":
             changes = [r["id"] for r in result.get("edits", []) if r["id"].startswith(f"v{v-1}-v{v}/")]
-        elif stage == "delta" or stage.startswith("qualifications-"):
+        elif stage in ("delta", "delta-additional") or stage.startswith("qualifications-"):
             if stage == "delta":
+                primary_deltas[v] = {row["id"]: row for row in result["findings"]}
                 reconcile_observations(issues, data, receipt)
-            for row in result["findings"] if stage == "delta" else result:
+            for row in result["findings"] if stage in ("delta", "delta-additional") else result:
                 r = issue(row["id"], stage)
                 r["history"].append(dict(receipt, verdict=row, actor=data.get("actor"), binding=data.get("binding"),
                                          attempt=data.get("attempt"), packet_sha256=data.get("packet_sha256")))
+                if stage == "delta-additional" and row.get("resolved"):
+                    # Dissent always reopens. A second positive cannot erase a
+                    # veto or displace the first independent signature.
+                    if (not primary_deltas.get(v, {}).get(row["id"], {}).get("resolved")
+                            or r["status"] == "fixed"):
+                        continue
                 anchor = data.get("positive_anchors", {}).get(row["id"], {})
                 authority = closure_authority(r, data, row, anchor, documents[str(v)], stage)
                 if authority:
@@ -896,21 +1080,25 @@ def summary_text(ledger, budget_info, action):
     d = ledger["disposition"]
     v = ledger["version"]
     pending = [slot for slot, status in ledger["slots"].items() if status != "complete"]
+    outstanding = (d["blockers"] if "issues" in d else
+                   [f"{k} · {r['status']}" for k, r in ledger["issues"].items()
+                    if r["status"] not in ("fixed", "qualified", "rejected", "owner-decided")])
     return SUMMARY.format(version=f"v{v}" if v else "Plan", status=d.get("status", "in progress"),
                           digest=ledger["documents"].get(str(v), {}).get("manuscript_sha256", "pending"),
                           blockers=list_text(d.get("blockers", []) + [f"Pending reader: {s}" for s in pending]),
                           changes=list_text(ledger["changed_blocks"]), fixed=list_text(
                               k for k, r in ledger["issues"].items() if r["status"] == "fixed"),
-                          unresolved=list_text(f"{k} · {r['status']}" for k, r in ledger["issues"].items()
-                                               if r["status"] not in ("fixed", "qualified", "rejected", "owner-decided")),
+                          unresolved=list_text(outstanding),
                           decisions=list_text(d.get("owner_rulings", [])), qualifications=list_text(d.get("qualifications", [])),
                           budget=f"Calls spent: {budget_info['spent']}. Left: {budget_info['left']}.", action=action)
 
 
 @contextmanager
-def invocation(run, plan, lock, command, cap=None, *, shadow=False):
+def invocation(run, plan, lock, command, cap=None, *, shadow=False, uncapped=False):
     with lock:
         session = History(run, plan, command, cap, shadow=shadow)
+        if uncapped:
+            session.cap = None
         # An unpaired start means the process died while it owned this lock.
         starts = {e["invocation"]: e for e in session.events if e["stage"] == "invocation-start"}
         finished = {e["invocation"] for e in session.events if e["stage"] == "invocation"}

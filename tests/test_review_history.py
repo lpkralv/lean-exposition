@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from test_release_review import plan_review_run
+from test_release_review import paper_conventions, plan_review_run
 
 
 def record(path):
@@ -63,7 +63,10 @@ def test_handoffs_through_partial_review_retry_and_export(tmp_path, monkeypatch)
     assert any(e["stage"] == "invocation" and e["invocation"] == event_id and e["data"]["status"] == "interrupted"
                for e in events(run))
     assert "v1/adversarial-1/F1" in (run / "SUMMARY.md").read_text()
-    assert (run / "release-review/v2/SUMMARY.md").read_bytes() == (run / "SUMMARY.md").read_bytes()
+    current_summary = (run / "SUMMARY.md").read_text()
+    archived_summary = (run / "release-review/v2/SUMMARY.md").read_text()
+    assert "](<release-review/v2/adversarial-1/report.md>)" in current_summary
+    assert archived_summary == current_summary.replace("](<release-review/v2/", "](<")
     for trace in (tmp_path / "calls-later").read_text().splitlines():
         prompt = json.loads(trace)[1]
         assert "CANARY" not in prompt and "Your prior observations" in prompt
@@ -125,7 +128,8 @@ def test_anchor_coordinates_and_unknowns(monkeypatch):
     assert doc.anchor(1, "α")["binding"] == "unknown"
 
 
-def test_closure_carries_only_with_complete_context_and_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("additional", [False, True])
+def test_closure_carries_only_with_complete_context_and_evidence(tmp_path, monkeypatch, additional):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src/engine"))
     import review_history as h
     writer = dict(backend="claude", model="writer")
@@ -160,7 +164,12 @@ def test_closure_carries_only_with_complete_context_and_evidence(tmp_path, monke
              protected=True, classification="mathematical-error", original_id="editor/F1")],
         actor=writer, binding="manifest-verified"))
     session.emit(2, "freeze", {}, freeze(d2))
-    session.emit(2, "delta", session.refs(sidecar), dict(actor=checker, binding="manifest-verified", inputs=dependencies,
+    if additional:
+        session.emit(2, "delta", session.refs(sidecar), dict(actor=writer, binding="manifest-verified", inputs=dependencies,
+                     result=dict(findings=[dict(id=k, resolved=True, reason="Self check.") for k in identifiers])))
+        assert h.reduce_events(session.events, run.name)["issues"][key]["status"] == "open"
+    session.emit(2, "delta-additional" if additional else "delta", session.refs(sidecar),
+                 dict(actor=checker, binding="manifest-verified", inputs=dependencies,
                  result=dict(findings=[dict(id=k, resolved=True, reason="Checked both uses.") for k in identifiers],
                              checks={k: {"passed": True} for k in ("statements","fidelity","citations","collateral","new_claims")}),
                  positive_anchors=dict.fromkeys(identifiers, repaired), obligations={key: observation}))
@@ -199,3 +208,72 @@ def test_only_explicit_bound_reconciliation_links_observations(monkeypatch):
     reconcile_observations(issues, dict(data, binding="manifest-verified"), dict(version=2))
     assert issues[new]["reconciliations"] == [dict(row, version=2)]
     assert issues[new]["status"] == issues[old]["status"] == "open"
+
+
+def test_accept_limitations_manifest_opt_in_and_frozen_legacy_replay(tmp_path):
+    import review_history as history
+
+    for enabled in (False, True):
+        run = tmp_path / str(enabled)
+        manifest = history.workflow(settling=True, accept_limitations=enabled)
+        plan = dict(review_workflow=manifest, settling_policy=7)
+        history.seal(run, plan)
+        history.publish(run, run / "release-review/v1/round.json", history.encoded(plan))
+        history.validate(run, plan)
+        assert dict(manifest) == (history.workflow(settling=True) | ({"accept_limitations": 1} if enabled else {}))
+        changed = dict(plan, review_workflow=history.workflow(settling=True, accept_limitations=not enabled))
+        with pytest.raises(history.PipelineError, match="changed or unsupported review workflow"):
+            history.validate(run, changed)
+
+
+@pytest.mark.parametrize("options", [(), ("--no-accept-limitations",)])
+def test_new_plan_accepts_limitations_by_default(tmp_path, monkeypatch, options):
+    cli, run = plan_review_run(tmp_path, monkeypatch, legacy=False, plan_options=options)
+    plan = record(run / "plan.json")
+    frozen = record(run / "review-history/workflow.json")
+    assert frozen == plan["review_workflow"]
+    assert frozen.get("accept_limitations", "absent") == ("absent" if options else 1)
+    assert "Settling review policy: 7" in cli("status", run.name).stdout
+
+
+def test_documented_access_limit_is_frozen_in_the_paper_and_exported(tmp_path, monkeypatch):
+    cli, run = plan_review_run(tmp_path, monkeypatch, legacy=False, mixed_external=True,
+                               sections_per_example=0, plan_options=("--call-cap", "60"))
+    root = run / "release-review"
+    draft = tmp_path / "paper.md"
+    draft.write_text(paper_conventions("# Summation\n\nThe index controls the sum.\n\n## About this document\n\n"
+                                       "Seminar notes.\n") + "\n## References\n\n"
+                     "- [L] A. Lee. *A book*. arXiv:0000.00000, 2000.\n")
+    flags = dict(NO_FINDINGS="1")
+    cli("review", run.name, "--manuscript", draft, **flags)
+    first = record(root / "current.json")
+    assert first["blockers"] == ["Limitations: Add the generated limitations to the manuscript."]
+    assert "Disposition: held." in (run / "ISSUES.md").read_text()
+    assert [(row["class"], row["reference_key"], row["title"], row["problem"]) for row in first["accepted"]] == [
+        ("reference", "L", "A book", "missing-evidence")
+    ]
+    assert (root / "v1/inputs/manuscript.md").read_bytes() == draft.read_bytes()
+    revision = tmp_path / "revision.md"
+    revision.write_text(draft.read_text().replace("controls", "determines"))
+    cli("review", run.name, "--revision", revision, **flags)
+    second = record(root / "current.json")
+    assert (second["version"], second["status"], second["blockers"]) == (2, "ready for owner", [])
+    note = root / "v2/CITATION-NOTE.md"
+    original = note.read_text()
+    assert original.endswith("- Reference: L — source copy not checked.\n")
+    assert (root / "v2/inputs/manuscript.md").read_text().endswith(original.replace("# Citation note", "## Citation note", 1))
+    dest = tmp_path / "reading"
+    cli("export", run.name, "--dest", dest)
+    assert (dest / "exposition.md").read_bytes() == (root / second["manuscript"]).read_bytes()
+    assert "| L | A book | 1 | 1 place: source copy not checked (source edition unavailable) |" in (dest / "ISSUES.md").read_text()
+
+    # Keep the pointer's file hash consistent so the independent note byte
+    # comparison has to detect the substituted note when it rebuilds the gate.
+    import hashlib
+
+    note.write_text(original.replace("not checked", "checked"))
+    second["hashes"]["v2/CITATION-NOTE.md"] = hashlib.sha256(note.read_bytes()).hexdigest()
+    for file in ("current.json", "v2/disposition.json"):
+        (root / file).write_text(json.dumps(second))
+    failure = cli("export", run.name, "--dest", tmp_path / "changed", check=False)
+    assert failure.returncode == 1 and "Citation note differs from the ledger" in failure.stderr
