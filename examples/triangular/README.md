@@ -4,6 +4,18 @@
 *n* positive integers is *n*(*n* + 1). The Lean project uses the toolchain pinned
 in `lean-toolchain` and has no package dependencies.
 
+## Check the installation without spending model calls
+
+From the example directory, run the following command. It builds the local project and stops at a plan. Keep its run ID separate from the live walkthrough below.
+
+```sh
+lean-exposition plan --project . --root Example.tri_twice --profile mixed --backend claude --call-cap 0
+```
+
+In a clean macOS installation of version 1.0.0, this found the theorem on line 5 of `Example.lean`, counted three project declarations and recorded zero provider attempts. The forecast started at 22 drafting calls, with the upper end depending on repairs. It listed eight first-round readers for a separate mixed review. These figures are estimates. Planning did not generate a manuscript.
+
+Stop here to keep usage at zero. The remaining steps show how to run a live draft and a separate review. They use real provider allowances. Use the same state directory throughout.
+
 ## 1. Open the project
 
 Follow the [install instructions](../../docs/GUIDE.md#install). Choose Claude
@@ -97,8 +109,7 @@ induction step and check that it explains why adding the next summand gives
 the next product. Read the Lean facts and check any citation warnings.
 Decide whether the draft is ready for release review.
 
-**Live result placeholder.** Replace `[draft call count]` with the count
-measured on the live run.
+Run `lean-exposition estimate "$run_id"` again. The prior-attempt count now includes the draft and any retries.
 
 **From a terminal.** Run the new plan. The
 command prints the draft path, its SHA-256, and the evidence paths.
@@ -127,8 +138,7 @@ held, read the blockers and decide what to do.
 Review checks and compiles the layout before status says `ready for owner`.
 Use that status to move to release approval.
 
-**Live result placeholder.** Replace `[review call count]` with the count
-measured on the live run and record `[final disposition]`.
+Check `ISSUES.md` for unresolved items before requesting another read. If the review has stopped, keep the current version and its findings together.
 
 **From a terminal.** Read `SUMMARY.md` and `NOTES.md` in the run
 directory for the disposition and outstanding work. To limit calls, add
@@ -189,9 +199,7 @@ and its manuscript digest. Open the bundle README and `exposition.md`. Check
 that the README names the version and digest you approved. Keep the whole
 bundle so the manifest can verify it.
 
-**Live result placeholder.** Replace `[finished exposition]` with a link to
-`output/exposition.md` after the live run. Keep the verified bundle in
-`examples/triangular/output/`.
+After verification, read `exposition.md` in the exported directory. Confirm that it contains the same argument you approved in step 7.
 
 **From a terminal.** Use the saved state from step 1 and the approved
 `version` and `manuscript_sha` from step 7. The export destination is a sibling
