@@ -18,12 +18,12 @@ Stop here to keep usage at zero. The remaining steps show how to run a live draf
 
 ## 1. Open the project
 
-Follow the [install instructions](../../docs/GUIDE.md#install). Choose Claude
+Follow the setup steps in the [user guide for installation and use](../../docs/GUIDE.md#install). Choose Claude
 Code or Codex and start it in `examples/triangular/`. The session should open
 in the directory with `lakefile.toml` and `Example.lean`. Use this directory
 for the whole walkthrough.
 
-**From a terminal.** With `PLUGIN_DIR` set as in the install instructions, use
+**From a terminal.** With `PLUGIN_DIR` set as in the user guide, use
 one shell for steps 1 through 6 and keep it open for step 8. Choose a backend
 that `backends` lists as available for the live steps. Use `backend=claude` if
 you use Claude.
@@ -170,7 +170,7 @@ Read the manuscript, credits and reports for every version the bundle will
 include. Check for private details and decide whether you can share the copy.
 
 Open your own interactive terminal outside the agent. Put the launcher
-on PATH as in the install instructions. Set `state_dir` to the parent of
+on PATH as in the user guide. Set `state_dir` to the parent of
 the saved run directory and `run_id` to the ID from step 4. Run the status
 command and check that it says `ready for owner`.
 

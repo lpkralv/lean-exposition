@@ -1,12 +1,12 @@
 # Editing with lean-exposition
 
+This guide covers four decisions for the person responsible for an exposition. [Choose the theorem](#1-choose-the-root), [decide how to use earlier work](#2-extend-merge-or-write-anew), [rule on review findings](#3-adjudicate) and [choose reviewers](#4-mix-model-families). The examples come from the [VP ≠ VNP series](https://github.com/lpkralv/lean-exposition-papers/tree/main/vp-vnp) and omit identifying details. See the [user guide for installation and use](GUIDE.md) for commands.
+
 ## Automatic editing
 
 Use `auto RUN_ID` for a policy-7 production run; add `--call-cap N` only to set a total call limit. Original quotations and exact replacements live in the run's `auto/gate/` directory. Review versions retain the proposed edits, the repair locators and the independent verdicts alongside the ordinary reader and delta receipts. The verifier checks each named mathematical repair against the frozen evidence. A mixed profile assigns verification to the other backend.
 
 The driver places source-access limitations in the citation note. It sends unsupported primary attributions back for removal or secondary attribution. The owner form uses fixed publication questions with proposed defaults. Read `STOP.md` for the decision the owner can make. [Automatic release review](GUIDE.md#automatic-release-review)
-
-Read this when you supervise the plugin rather than only run it: choosing which theorem to explain, deciding whether new material extends an earlier paper, ruling on review findings, and choosing reviewers. The plugin leaves these four judgments to you. Examples are anonymised from a series of expositions of the public VP ≠ VNP Lean proof.
 
 ## 1. Choose the root
 

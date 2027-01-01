@@ -1,37 +1,186 @@
-# Lean exposition
+# Lean Exposition
 
-Lean exposition plans, drafts, reviews and packages an explanation of a Lean proof.
+Lean Exposition is a plugin for Claude Code and Codex. You name a theorem in a Lean 4 project on your computer. The plugin traces what the proof depends on, asks AI writers to explain the strategy and the hardest steps, and has AI reviewers compare the draft with the formal statements and the source. The result is a mathematical paper for a reader who knows the subject and does not read Lean. You can also bring a manuscript you already have for review.
+
+Lean checks the formal proof. No part of this plugin certifies the English explanation. Treat the output as a draft that comes with a record of what was checked and what remains open.
+
+**Status.** [Version 1.0.0](https://github.com/lpkralv/lean-exposition/releases/tag/v1.0.0) is available on GitHub. The public installation and planning example were tested on macOS. Every paper in the [companion repository of examples](https://github.com/lpkralv/lean-exposition-papers#readme) was written before this release.
+
+[Ranked example papers](https://github.com/lpkralv/lean-exposition-papers#how-to-read-the-ranking) · [How it works](#how-it-works) · [Current status](#current-status) · [Strengths and limitations](#strengths-and-limitations) · [Install](#install) · [Try the example](#try-the-example) · [Common workflows](#common-workflows) · [User guide for installation and use](docs/GUIDE.md) · [Technical reference](#technical-reference)
+
+## What a proof explanation adds
+
+The example theorem in this repository says that twice the sum of the first $n$ positive integers is $n(n+1)$. In [Example.lean](examples/triangular/Example.lean) the induction step is one line.
+
+```lean
+rw [tri, Nat.mul_add, ih, product_step]
+```
+
+The rewrite names the facts Lean uses. Why is there a separate lemma called [`product_step`](examples/triangular/Example/Basic.lean)? Adding the next integer raises the doubled sum by $2(n+1)$. The induction hypothesis accounts for the old sum. What remains is the identity
+
+$$
+n(n+1) + 2(n+1) = (n+1)(n+2).
+$$
+
+Factoring out $n+1$ shows why the next product has the right shape. It also shows how the proof divides the work. Induction handles the sum and the lemma handles the arithmetic.
+
+The [writing brief](prompts/tasks/writing-brief.md) asks for this kind of account at every hard step. In a long proof the question might be why two different cuts through a network must use the same terms. The aim is a paper from which a reader could reconstruct the choice.
+
+## How it works
+
+| Stage | What happens | What you can inspect |
+| --- | --- | --- |
+| 1. Choose a theorem | You give a qualified Lean name, or the [survey command](docs/GUIDE.md#survey-a-compiled-project) ranks the results that a project's main theorems depend on. This runs on your computer and makes no model calls. | `survey.md`, with up to ten ranked candidates and the source lines that support each one |
+| 2. Plan | Lake builds the project. The planner reads the compiled proof terms, follows their dependencies, matches them to source lines and groups compiler-generated helpers with the declarations they serve. This step is also local. | A proof plan, a [record of the source lines covered](#compare-candidate-roots) and an estimate of the model calls that drafting and review would make. You can stop here. |
+| 3. Draft | Writers receive the selected proof material. The brief asks for the obstacle, the reason the central construction gets past it, a worked calculation at each hardest step, the simpler approaches that fail and a worked example. A second pass can reorganize the whole paper. | The manuscript, `concordance.md` relating its results to Lean declarations, and `rewrite-log.md` |
+| 4. Check the draft | Scripts compare protected statements, definitions and displayed formulas across the rewrite and look for lost proof steps. Model readers test new sentences, required passages and worked examples against the evidence. Citations are checked against retrieved sources. | `claimcheck.json`, the citation ledger and the open findings in `ISSUES.md`. See [the rewrite checks](docs/GUIDE.md#whole-paper-rewrite). |
+| 5. Review a frozen version | The plugin saves a fixed copy of the manuscript and records its SHA-256 digest. Readers with different briefs look for mathematical errors, referee the exposition, read without the Lean source and read for prose. A model consolidates their findings and rules on each one. Every later edit needs its own check. | Each reader's `report.md`, the rulings, `SUMMARY.md`, `ISSUES.md` and `STOP.md`. See [review](docs/GUIDE.md#review). |
+| 6. Export | Once a draft is available, you can export a reading copy. A release copy requires a finished review, a compiled PDF unless you opt out, and your approval of the exact version, typed in your own terminal. | A [bundle](docs/GUIDE.md#take-a-copy) with the manuscript, the review history, the Lean check records and a manifest of SHA-256 digests |
+
+Three skills share one saved run. Use [explain](skills/explain/SKILL.md) to choose a theorem and draft a paper, [review](skills/review/SKILL.md) to check or revise a manuscript, and [package](skills/package/SKILL.md) to export a copy. The same steps are available from a terminal through the `lean-exposition` command.
+
+## Current status
+
+- **Release.** Version 1.0.0 is the tag `v1.0.0` at commit `c3160ab`. The default branch has expanded documentation. Its executable files match the tag.
+- **Distribution.** The plugin is available from GitHub. Claude Code installs it from this repository's own marketplace file. Codex loads it from a checkout. Anthropic's plugin directory has no listing for it yet.
+- **What was tested on the public release.** Installation on macOS, and the planning example in [Try the example](#try-the-example), which builds a Lean project and makes zero model calls.
+- **What the examples show.** The [19 expositions and one retired draft](https://github.com/lpkralv/lean-exposition-papers#readme) in the companion repository were all written before 1.0.0, by earlier workflows. None has been rerun with this release.
+- **Review of the examples.** AI models reviewed them. None has had human peer review.
+- **Tests.** The [test suite](tests/README.md) uses local Lean fixtures and stand-ins for model providers. Passing those tests cannot establish the quality of a paper.
+
+## Strengths and limitations
+
+### Strengths
+
+- **It finds the argument inside a large project.** Planning reads compiled proof terms, so it sees a lemma hidden behind a tactic or spread across files. In the example it selects `tri`, `product_step` and `tri_twice`, and it leaves out the neighboring theorem `unrelated`.
+- **It asks for the hard step to be worked.** The [writing brief](prompts/tasks/writing-brief.md) requires an outline, the obstacle, a calculation at each hardest step and an account of the simpler approaches that fail. In the historical [tensor papers](https://github.com/lpkralv/lean-exposition-papers/tree/main/tensor-distances), readers of the draft that compressed the key calculation asked to see it worked.
+- **It protects statements and displayed formulas during a rewrite.** In the [tensor Version 7 benchmark](https://github.com/lpkralv/lean-exposition-papers/blob/main/tensor-distances/v7/ISSUES.md), run before this release, a check of this kind rejected a proposed repair that changed a displayed identity.
+- **It keeps a record.** Each reviewed version is fixed with its SHA-256 and its reviewer assignments. Open findings go to `ISSUES.md`. The reason a run stopped goes to `STOP.md`. Accepted gaps in citation evidence appear in the paper’s citation note.
+- **It records stalled reviews.** The [reader procedure](skills/review/READER-CHECK.md) asks what evidence would settle a disagreement about clarity. Draft and release checks track the best open-finding count. Two attempts without improvement trigger a stop, with a final targeted recheck where applicable. Uncapped automatic repair and release review also stop if the same finding returns a third time after repair. A stop leaves unresolved issues on record. See [accepted limitations and convergence](docs/GUIDE.md#accepted-limitations-and-convergence).
+- **It can use two model families.** The mixed profile pairs Claude and Codex readers. In the VP ≠ VNP series each family caught errors the other missed. The [editor's guide](docs/EDITOR.md#4-mix-model-families) gives the cases.
+
+### Weaknesses and known failures
+
+- **A false sentence can pass.** In [tensor Version 5](https://github.com/lpkralv/lean-exposition-papers/blob/main/tensor-distances/v5/ISSUES.md) three incorrect explanations passed the automatic check of that time. One required equal energies and omitted equal sizes. Version 1.0.0 extends the claim check to explanatory prose and worked examples. No test shows that it would catch those three errors.
+- **There is no controlled comparison with the earlier workflows.** We have not rerun any example paper with 1.0.0. The [comparison page](https://github.com/lpkralv/lean-exposition-papers/blob/main/SKILL-COMPARISON.md) says which recurring problems have a check and which still need judgment.
+- **The historical reviews were automated.** AI readers can share blind spots. None of the historical examples has had human peer review.
+- **A dependency list does not explain a proof.** The planner reports what the proof used. Deciding which of those facts a reader needs explained takes judgment. Missing source ranges reduce what the planner can show. Reader comparisons of the four tensor accounts did not establish a best version.
+- **Citations and history need a person.** The checker retrieves sources and flags missing support. It cannot settle priority or read a source it cannot reach. Such a gap can stay in the paper as a disclosed limitation. A false attribution has to be corrected.
+- **Runs are long and use your model allowance.** New runs have no default call cap. The Version 7 benchmark took 56 model calls over 4 hours 36 minutes, before any independent publication review, with a workflow that predates this release. Ask for the estimate and set `--call-cap N` before you start. The cap counts attempts. The cost of each attempt varies.
+- **Material leaves your computer.** Planning builds code from the project locally, so use a project you trust. Drafting and review can send the staged proof material, the manuscript and supporting evidence to Anthropic, OpenAI or both. Run files and caches remain on disk until removed. Literature and citation checks contact external sites. See [what leaves your computer](docs/GUIDE.md#what-leaves-your-computer).
+- **Project requirements.** The root project needs a declarative `lakefile.toml`. Source papers can be pinned from GitHub only. Release review runs on Claude Code and Codex only. The release was tested on macOS.
+- **The approval guard is local.** It prevents accidental writes to the release record. It assumes you control the machine and the local approval key.
 
 ## Example papers
 
-[Browse 19 expositions and one retired draft, ranked by completeness and evidence of correctness](https://github.com/lpkralv/lean-exposition-papers#readme). Each guide identifies the writing process, a passage worth reading and known errors or gaps. All these examples predate Lean Exposition 1.0.0.
+[Lean Exposition Papers](https://github.com/lpkralv/lean-exposition-papers#readme) is the companion repository. It ranks **19 expositions and one retired draft** by completeness and evidence of correctness, with unresolved errors and incomplete drafts at the bottom. **All of them predate 1.0.0.** They come from earlier scripts, editorial revisions and automatic runs that had no numbered releases. The collection keeps the errors that led to later changes in the skill.
 
-- [OEIS A386660](https://github.com/lpkralv/lean-exposition-papers/tree/main/oeis/a386660/v2) shows how one column of Pascal’s triangle controls a growth rate. The numerical example was checked separately.
-- [Tensor distances, Version 4](https://github.com/lpkralv/lean-exposition-papers/tree/main/tensor-distances/v4) works through a crossing and midpoint calculation. The final manuscript still lacks a full technical review.
-- [The VP ≠ VNP series](https://github.com/lpkralv/lean-exposition-papers/tree/main/vp-vnp) follows both branches of the proof and explains why a separate rewrite was retired.
+| Start here | What to look for |
+| --- | --- |
+| [OEIS A386660](https://github.com/lpkralv/lean-exposition-papers/tree/main/oeis/a386660/v2), rank 1 | An entropy crossing shows which of two bounds wins in each column of Pascal's triangle. The lower bound then singles out one column near the crossing. A separate calculation reproduced all 19 lines of the numerical example. |
+| [Four accounts of one tensor theorem](https://github.com/lpkralv/lean-exposition-papers/tree/main/tensor-distances), ranks 12 and 17 to 19 | Version 4 works a crossing and midpoint calculation before the general argument. Version 5 compresses that step and contains three known errors. |
+| [Six VP ≠ VNP companions and a retired rewrite](https://github.com/lpkralv/lean-exposition-papers/tree/main/vp-vnp), ranks 10, 11, 13 to 16 and 20 | The thin-trees paper follows one word through the argument. Its notes list three mathematical repairs that still await a final check. |
+
+Each paper has a reading guide that says how it was produced, which passage to read first and what to be careful about. Its issue notes list corrections and open problems. [Which problems does Lean Exposition address?](https://github.com/lpkralv/lean-exposition-papers/blob/main/SKILL-COMPARISON.md) relates the recurring problems to the checks in 1.0.0.
+
+One earlier exposition is published separately. [The Casimir exposition, Version 2](https://doi.org/10.5281/zenodo.24619939) explains Levent Alpöge's tableau Casimir bound. [Its repository](https://github.com/lpkralv/alpoge-lean-expositions) holds the full review record and a description of an early version of the method. Its notes say what review corrected in Version 1, including a false attribution.
 
 ## Install
 
-Install Python 3.11 or later and elan. Follow the guide to put `lean-exposition` on PATH and load the skills in Claude Code or Codex. [Installation guide](docs/GUIDE.md#install)
+You need Python 3.11 or later, elan, and a Lean 4 project whose root has a declarative `lakefile.toml`, with its pinned toolchain and dependencies. Planning makes no model calls. Drafting and review need a Claude Code login, a Codex login or both. By default the plugin works through those subscription logins and refuses API keys.
 
-For marketplace installation in Claude Code, run these commands.
+**Claude Code.** Install from this repository's marketplace.
 
 ```text
 /plugin marketplace add https://github.com/lpkralv/lean-exposition
 /plugin install lean-exposition@lean-exposition-local
 ```
 
-After installation, open a Lean project in Claude Code and run `/lean-exposition:explain` with the theorem name. Ask for an estimate first. Planning uses the local Lean toolchain. Drafting and review use your configured model providers and can consume substantial subscription usage. To set a hard limit, specify a total call cap before starting.
+Then open your Lean project in Claude Code and run `/lean-exposition:explain` with the theorem name. Ask for the estimate first.
 
-The three skills are [explain](skills/explain/SKILL.md), [review](skills/review/SKILL.md) and [package](skills/package/SKILL.md). The plugin is distributed under the [MIT license](LICENSE).
+**From a checkout, for Codex or terminal use.** Clone the repository and put the launcher on PATH.
+
+```sh
+git clone https://github.com/lpkralv/lean-exposition
+export PLUGIN_DIR="$PWD/lean-exposition"
+export PATH="$PLUGIN_DIR/scripts:$PATH"
+```
+
+For Codex, link each of the three directories in `$PLUGIN_DIR/skills` into `~/.agents/skills/`. For Claude Code, you can load the checkout with `claude --plugin-dir "$PLUGIN_DIR"`. To put the launcher in a separate bin directory, run `"$PLUGIN_DIR/install-launcher"` and keep the checkout in place. Run `lean-exposition backends` to check your provider logins without sending a prompt.
+
+Some steps need further tools. Source retrieval uses Git and curl. Pinned source papers need Poppler's `pdftotext`. The PDF stage needs `pdflatex`. Verifying an exported bundle uses `shasum`. See the [user guide for installation and use](docs/GUIDE.md), especially [setup](docs/GUIDE.md#install) and [model profiles](docs/GUIDE.md#models-and-profiles).
 
 ## Try the example
 
-The example follows `Example.tri_twice` from a local estimate to a reviewed copy. Open the walkthrough for what to ask the agent and what to check at each step. [The example in `examples/triangular/`](examples/triangular/README.md)
+From a checkout with the prerequisites installed, run this command in the repository root. It builds the small Lean project, stops with a plan and makes no model calls.
 
-After planning, `lean-exposition auto RUN_ID --call-cap N` drives drafting, mathematical repair, review and PDF production. Read the run’s `STOP.md` for readiness or the next decision. [Automatic release review](docs/GUIDE.md#automatic-release-review)
+```sh
+scripts/lean-exposition plan --project examples/triangular --root Example.tri_twice --profile mixed --backend claude --call-cap 0
+```
 
-To choose a theorem to explain, run `lean-exposition survey` on a compiled project or a Pass A database. It checks which results the headline theorems depend on and ranks those results by source lines. [Survey a compiled project](docs/GUIDE.md#survey-a-compiled-project)
+In the macOS test of version 1.0.0 the plan found `Example.tri_twice` on line 5 of `Example.lean`, grouped 12 Lean entries into three project declarations and recorded zero provider attempts. The forecast started at 22 drafting calls, with an upper end that depends on repairs, and listed eight first-round readers for a separate mixed review. These figures estimate later calls. Planning writes no manuscript. A first plan may need to build the extractor in your user cache. Check [disk requirements](docs/GUIDE.md#troubleshooting) before planning a large project.
+
+The [walkthrough](examples/triangular/README.md) starts a separate live run for drafting, review and export. Those steps use your model allowance.
+
+## Common workflows
+
+### Explain a theorem with the agent
+
+1. Open the project's Lake root in Claude Code or Codex.
+2. Ask for a plan and an estimate.
+
+   > Explain the proof of `Example.tri_twice` with lean-exposition. Give me the estimate first and wait for my approval.
+
+3. Read which providers will receive the proof material and how many calls the plan forecasts. State a total call cap if you want one.
+4. Specify any audience or credit preferences. The [walkthrough](examples/triangular/README.md#4-answer-the-owner-questions) shows how to record them.
+5. Read the draft, the Lean facts and the citation ledger.
+6. Ask for a release review and rule on the findings referred to you.
+7. Approve the exact version in your own terminal, then ask for the release copy.
+
+### Run the stages separately from a terminal
+
+From the checkout, run `cd "$PLUGIN_DIR/examples/triangular"` to use this example. These are separate commands to use as the run progresses. Substitute your run ID, call cap and output directory. Read the status before continuing after a stop. The last command exports a local reading copy.
+
+```sh
+lean-exposition backends
+lean-exposition plan --project . --root Example.tri_twice --backend claude
+lean-exposition estimate RUN_ID
+lean-exposition run RUN_ID --call-cap N
+lean-exposition review RUN_ID
+lean-exposition status RUN_ID
+lean-exposition export RUN_ID --dest DIR
+```
+
+`plan` prints the run ID. The cap `N` is a total for the run and includes retries and calls already made. The [walkthrough](examples/triangular/README.md) adds the owner questions, the rulings on findings and the [terminal approval](examples/triangular/README.md#7-approve-the-release-in-a-terminal) that a release copy requires.
+
+### Other starting points
+
+| Goal | Command | Section of the user guide |
+| --- | --- | --- |
+| Choose which theorem to explain | `lean-exposition survey --project PROJECT --out-dir DIR --headline Project.mainTheorem` | [Survey a compiled project](docs/GUIDE.md#survey-a-compiled-project) |
+| Draft and review unattended | `lean-exposition auto RUN_ID --call-cap N`, then read `STOP.md` in the run directory | [Automatic release review](docs/GUIDE.md#automatic-release-review) |
+| Review a manuscript you already have | `lean-exposition review RUN_ID --manuscript paper.md`, after planning its theorem | [Adopt or revise a manuscript](docs/GUIDE.md#adopt-or-revise-a-manuscript) |
+| Send readers' reports back to the drafter | `lean-exposition run RUN_ID --from revise --reader-report report.md` | [Send a reader report to the drafter](docs/GUIDE.md#send-a-reader-report-to-the-drafter) |
+| Prepare work without contacting a provider | `lean-exposition auto RUN_ID --no-dispatch` | [Automatic release review](docs/GUIDE.md#automatic-release-review) |
+
+## Documentation
+
+- The [user guide for installation and use](docs/GUIDE.md) takes you from installation to export.
+- The [editor’s guide](docs/EDITOR.md) covers choosing the theorem, extending an earlier paper, ruling on findings and choosing reviewers.
+- [Where drafting and automatic review can stop](docs/STOPS.md) lists each stopping condition and what to do next.
+- The [documentation index](docs/README.md) links to individual tasks and defines the terms used in the guides.
+
+## Credit and license
+
+Louis P. Slothouber set the goal of building a tool to explain Lean proofs and publishes this repository. The theorems and formal proofs explained in the example papers belong to the authors and projects credited in each paper. The expositions are separate texts, written and reviewed by AI models.
+
+The plugin is distributed under the [MIT license](LICENSE). To [report a problem](https://github.com/lpkralv/lean-exposition/issues), include the plugin version, Lean toolchain, command and a small example you can share. Remove private proof material and account details from logs.
+
+## Technical reference
+
+The remaining sections describe the dependency extractor, which the code calls Pass A, and the files it writes. Read them to audit the planner or to compare proof coverage across papers. For ordinary use, continue with the [user guide for installation and use](docs/GUIDE.md).
+
+[Run the extractor](#run-pass-a) · [Output files](#outputs) · [Graph construction](#compiled-graph-and-folding) · [Source index format](#source-index-format) · [Measures](#measures) · [Coverage comparison](#compare-candidate-roots) · [Prior accounts](#standing-report-and-blind-draft) · [Repository layout](#layout) · [Typesetting](#typeset-a-reviewed-manuscript)
 
 ## Run Pass A
 

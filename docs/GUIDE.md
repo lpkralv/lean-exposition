@@ -1,24 +1,11 @@
-# From a Lean theorem to a reading copy
+# Lean Exposition user guide
 
-## Automatic release review
+This guide covers installation, choosing a theorem, estimating model usage, drafting, review and export. Choose the starting point that fits your project.
 
-Use `auto` for unattended drafting and release review. Plan with `--backend codex` to assign Codex the writing and revision roles, and confirm the routing and call estimate. Show the estimate and start the run. Set `--call-cap N` only when the owner specifies a total limit, including calls already used. Run the same command to resume.
-
-```sh
-lean-exposition auto RUN_ID --state-dir /path/to/state
-```
-
-Keep `--state-dir` on plan, estimate, and resume commands for a run in a nondefault state directory. Omit it when using the default directory.
-
-New runs use convergence for the draft gate and release review. The driver resumes a completed draft gate at its last reader reports. It applies precise mathematical corrections and rechecks the changes against the evidence. Excess explicitly labelled optional material goes to the gate reviser. Any unmet 15 percent target is recorded in ISSUES.md. During release review it proposes revisions, submits them through settling preflight, and checks the abstract against the body. The layout pass compiles the PDF and checks the typeset abstract.
-
-For a source paper, supply `--source-pdf /path/to/paper.pdf` on first submission. The edition must pass the ordinary Git pin check. For a plan without a draft, `--manuscript paper.md` starts automatic review from an existing paper.
-
-Read `STOP.md` in the run directory. A cap stop gives calls used and the estimate to continue. An uncapped repair stops on convergence and records the remaining findings as open. Automatic repair can work with proposed defaults in `preferences.json`. At the release decision, the owner confirms or changes each proposed default and passes the completed file with `--preferences FILE`. A root-proof error holds release and records the tool's diagnosis. A convergence stop names the reason and points to `ISSUES.md`. See [accepted limitations and convergence](#accepted-limitations-and-convergence). At readiness, the owner can inspect the PDF and use the release approval command. The approval prompt and SUMMARY.md show each release reader’s verdict and up to 1,500 characters outside the listed findings, with a link to the full saved reply.
-
-Use `--no-dispatch` on an offline copy to stop before login or provider admission. Local repairs and packet preparation can still write files in the copy.
-
-Follow the example in [`examples/triangular/`](../examples/triangular/README.md) for the steps to draft, review and export `Example.tri_twice`.
+- **Trying the plugin for the first time?** [Install it](#install), then [plan the triangular-number example without making a model call](../examples/triangular/README.md#check-the-installation-without-spending-model-calls).
+- **Working on a Lean proof?** [Find the declaration](#find-the-name) or [survey the project](#survey-a-compiled-project). [Plan and estimate](#plan-and-estimate) before you [start drafting](#run-the-draft). Check [what goes to providers](#what-leaves-your-computer).
+- **Already have a draft?** [Adopt an existing manuscript](#adopt-or-revise-a-manuscript) or [resume review](#review). For a stopped run, read [the stop reasons](STOPS.md) and [troubleshooting](#troubleshooting).
+- **Ready to share?** [Take a local reading copy](#take-a-copy) or follow the [owner approval and release steps](../examples/triangular/README.md#7-approve-the-release-in-a-terminal).
 
 [Install](#install) · [Survey](#survey-a-compiled-project) · [Plan](#plan-and-estimate) · [Draft](#run-the-draft) · [Review](#review) · [Adopt or revise](#adopt-or-revise-a-manuscript) · [Settling](#settling-release-review-policy-7) · [Limitations](#accepted-limitations-and-convergence) · [Layout](#layout-before-release) · [Export](#take-a-copy) · [Troubleshooting](#troubleshooting)
 
@@ -34,7 +21,7 @@ export PATH="$PLUGIN_DIR/scripts:$PATH"
 
 In Claude Code, load the checkout with `claude --plugin-dir "$PLUGIN_DIR"`. For Codex, link each directory from `$PLUGIN_DIR/skills` into `~/.agents/skills/`. To install the launcher in a separate bin directory, run `"$PLUGIN_DIR/install-launcher"` and keep the checkout in place. Install Git and curl for repository and source retrieval, Poppler’s `pdftotext` for pinned papers and `shasum` for bundle verification. Planning requires Python 3.11 or later, elan, the project's pinned Lean toolchain and local dependencies.
 
-Planning requires a declarative `lakefile.toml` in the root project. Prebuilt dependencies can use executable configurations.
+Planning requires a declarative `lakefile.toml` in the root project. The planner rejects a root with `lakefile.lean`. Prebuilt dependencies can use executable configurations.
 
 Approval is a local trust boundary. Only the owner runs `approve-release` in an interactive terminal and retypes the displayed 12-character digest. The command refuses a nonempty `LEAN_EXPOSITION_AGENT`, `CLAUDECODE` or `CODEX_THREAD_ID`. The command authenticates the decision, public links and licence with a private per-run key bound to the version directory and both digests. Signed release requires every round to carry the current feature set, a frozen convergence policy or historical version limit, format-2 findings and either the settling marker with policy 7 or full-panel policy 8. Adopt historical manuscripts with ineligible rounds under a current plan. The Claude Code hook guards Write, Edit and Bash commands naming the approval file or key. These controls prevent accidental writes. A process with deliberate access to all the owner’s files can obtain the key.
 
@@ -73,6 +60,26 @@ Keep the private owner form outside the state directory. Reuse it for another pa
 New plans enable review history, owner decisions, citation inventory, stable prompt prefixes, collateral checks and evidence retries. Planning without a form freezes an empty set of permissions. A saved run uses its original manifest. When reproducing an older plan, `plan --legacy-workflow` recreates the historical path. Add its original `--review-workflow FEATURE` selections if it used an earlier opt-in workflow.
 
 New plans can accept citation findings about missing evidence as documented limitations. Pass `plan --no-accept-limitations` to keep eligible findings open too. The choice is frozen in the run. [Accepted limitations and convergence](#accepted-limitations-and-convergence)
+
+## Automatic release review
+
+Use `auto` for unattended drafting and release review. Plan with `--backend codex` to assign Codex the writing and revision roles, and confirm the routing and call estimate. Show the estimate and start the run. Set `--call-cap N` only when the owner specifies a total limit, including calls already used. Run the same command to resume.
+
+```sh
+lean-exposition auto RUN_ID --state-dir /path/to/state
+```
+
+Keep `--state-dir` on plan, estimate, and resume commands for a run in a nondefault state directory. Omit it when using the default directory.
+
+New runs use convergence for the draft gate and release review. The driver resumes a completed draft gate at its last reader reports. It applies precise mathematical corrections and rechecks the changes against the evidence. Excess explicitly labelled optional material goes to the gate reviser. Any unmet 15 percent target is recorded in ISSUES.md. During release review it proposes revisions, submits them through settling preflight, and checks the abstract against the body. The layout pass compiles the PDF and checks the typeset abstract.
+
+For a source paper, supply `--source-pdf /path/to/paper.pdf` on first submission. The edition must pass the ordinary Git pin check. For a plan without a draft, `--manuscript paper.md` starts automatic review from an existing paper.
+
+Read `STOP.md` in the run directory. A cap stop gives calls used and the estimate to continue. An uncapped repair stops on convergence and records the remaining findings as open. Automatic repair can work with proposed defaults in `preferences.json`. At the release decision, the owner confirms or changes each proposed default and passes the completed file with `--preferences FILE`. A root-proof error holds release and records the tool's diagnosis. A convergence stop names the reason and points to `ISSUES.md`. See [accepted limitations and convergence](#accepted-limitations-and-convergence). At readiness, the owner can inspect the PDF and use the release approval command. The approval prompt and SUMMARY.md show each release reader’s verdict and up to 1,500 characters outside the listed findings, with a link to the full saved reply.
+
+Use `--no-dispatch` on an offline copy to stop before login or provider admission. Local repairs and packet preparation can still write files in the copy.
+
+Follow the example in [`examples/triangular/`](../examples/triangular/README.md) for the steps to draft, review and export `Example.tri_twice`.
 
 ## Run the draft
 
@@ -172,6 +179,43 @@ lean-exposition review RUN_ID --owner-ruling ruling.json
 Full-panel rounds, the initial settling round and the optional final read send the complete manuscript. Subsequent settling readers receive excerpts and the corresponding ledger rows with original manuscript line numbers. The receipt establishes the text sent, the returned assessment and the verbatim passage it cites. It cannot establish that the reader understood every line. Journal readers also enumerate the external references for comparison with the citation ledger. A pending credit line holds release until the owner confirms documented wording or explicitly omits credits. Legacy reviews remain available for replay and reading copies. Start a current plan to release one of those manuscripts.
 
 The [editor's guide](EDITOR.md#owner-rulings) gives the permitted decisions for each finding type. The disposition dates the ruling. An accepted qualification also needs an exact manuscript quote and independent confirmation.
+
+## Settling release review (policy 7)
+
+New plans use settling policy 7. The first panel reads the whole manuscript independently. Later panels get the changed passages, their dependent uses and the open items. Source line numbers in those packets still refer to the frozen manuscript. On unchanged passages, ordinary new style findings become suggestions. Mathematical objections, required repairs and findings subject to limitation review still receive a disposition. The disposition groups objections by passage and claim and lists the issues still open. A positive delta verdict confirms a repair.
+
+Run `lean-exposition review RUN_ID --preflight --revision FILE` before submitting an edited candidate. This local command reports which checks ran and the candidate SHA-256 when it inspected a settling candidate. It selects possible mathematical edits heuristically and extracts recognizable locator text. Compare changed claims manually with the actual source, especially inequalities and hypotheses. On first adoption use `--preflight --manuscript FILE` for layout and disclosure checks, including the closing heading and formal language. A missing locator is printed explicitly. Resolve every listed accepted finding by editing its passage, recording an eligible owner ruling or confirming a qualification. Then submit the same file with `review RUN_ID --revision FILE`. Submission repeats the local checks.
+
+New runs use the convergence rule below, including when limitations must be repaired. Earlier runs keep their frozen rule. After a convergence stop the owner can qualify named editorial items through the ruling form, stop review, or submit a repaired candidate with `--resume-after-repair --revision FILE`. The repair still has to pass preflight. A ruling binds the finding’s claim to its passage digest. Applying a ruling to a mathematical finding requires its exact ID. A require-fix decision keeps its repair open. A ready candidate can receive one optional `review RUN_ID --final-read` within the plan's version limit.
+
+Keep descriptions of citation checking out of the manuscript, apart from the generated Limitations subsection described below. Each round generates CITATION-NOTE.md from its frozen ledger. The note discloses unavailable original-language sources, unpublished companions, blocked DOI resolution and paywalls or cookie walls. A wrong locator, contradicted attribution or missing check has its own disposition.
+
+## Accepted limitations and convergence
+
+A new plan can document a citation limitation only when the checker or adjudicator records `problem: missing-evidence`. This can cover a bibliography entry, locator, edition or source check. The other field values are `wrong-binding`, `false-or-misattributed` and `other`. These findings, missing checks and archived findings without the field stay open for repair or verification. Mathematical and owner-required repairs stay open. Concordance location failures are tool issues recorded in ISSUES.md.
+
+Accepted items appear in a `## Limitations` subsection under `## Citation note`, a separate, tool-generated section of the manuscript that intentionally follows "Sources and checking", and in `ISSUES.md` in the run directory with any open items. `auto` inserts the subsection. With manual `review`, a version that lacks it is held with "Add the generated limitations to the manuscript". Copy the `## Limitations` block from that round's `CITATION-NOTE.md` exactly into the Citation note section and submit the file with `--revision`. Exports include `ISSUES.md`. A limitation stays in the note when a later reader omits it. Verification, a confirmed repair, or a change to the cited reference, URL or locator can clear it.
+
+The draft gate, automatic repair and release review stop after two attempts that fail to beat their best open-finding count. For example, 5, 4, 5, 4 stops on the last 4. The release-review count starts again after a ready or documentation-only round with zero substantive findings. Repeated zero-count holds can still stop. The draft gate applies exact requested replacements and rechecks them, with a final exact edit and recheck at the plateau when applicable. A math error holds the gate immediately. Uncapped automatic repair and release review also stop when the same finding returns a third time after repair.
+
+Each improving attempt strictly lowers a nonnegative integer. Between improvements, two flat attempts exhaust the allowance. The gate's final exact recheck adds at most one attempt per best count. An unreadable independent report leaves release held. Other available work can proceed, and that reader receives a full read next time. Repeated submissions that leave the same round unchanged stop after two attempts. Retry and timeout limits still apply to individual calls. This gives every automatic drafting and review cycle a stopping point without a call cap or a fixed version limit.
+
+Read the stop reason and open findings in `ISSUES.md` and `STOP.md`. A ready paper or a pending owner decision ends the automatic review. After a convergence stop the owner can qualify named items, stop, or submit a repair with `review RUN_ID --resume-after-repair --revision FILE`.
+
+## Answering findings on a policy-7 revision
+
+After a recorded upgrade you can answer an open adjudicated finding on the next manuscript, including one the previous panel accepted without referral. Show the owner the finding and the candidate passage. Generate a form for the confirmed decision. Line numbers start at one.
+
+```sh
+lean-exposition owner-ruling-form RUN_ID --candidate next.md --line 12 --id "$finding" --owner "$owner" --decision reject --reason "$reason" --form decision.json
+lean-exposition review RUN_ID --revision next.md --candidate-ruling decision.json --repair-locators repairs.json --preflight
+```
+
+For a supersession, add `--supersedes OLD_FORM_SHA256` to the form command. Read the digest from the previous signed entry for that ID (`owner_form_sha256`). The new entry records both values. The original decision file stays in the run. For a batch, combine the entries from forms with identical bindings and signer. Every entry binds the original adjudicated claim and a particular candidate passage. An unnamed mathematical finding still needs its own disposition. A qualification requires a verbatim disclosure and independent confirmation.
+
+When the repair is elsewhere, give the operator’s locators as a JSON list, for example `[{"id":"v2/cold_read-2/F1","line":12,"quote":"Each defect is nonnegative"}]`. Quote changed text on that candidate line. For an evidence finding, point to the corresponding revised citation or passage and retain the evidence for the delta reader. An external note alone cannot supply a manuscript quote. Supply either or both files as needed. After preflight passes, submit the same revision with the same flags and any owner-specified call cap. Preflight checks the location. The delta reader must still confirm the repair against the original objection.
+
+Historical runs keep their frozen workflow. To adopt settling, use `review RUN_ID --upgrade-policy 7` after a completed version. This records the transition for the next version. Supply the repaired candidate with `--revision FILE` in the same command or a subsequent submission. A policy number alone cannot distinguish the earlier full-panel workflow from settling. The new round also records its settling marker and its parent's digest.
 
 ## Layout before release
 
@@ -335,43 +379,6 @@ If a stage pauses after a malformed reply, resume with the saved ID. Check SUMMA
 For a manual check or handoff, find the matching completed command in `review-history/events/` and take its `invocation` ID. Save a short note in `review-history/annotations/ID.md`. The next render includes it in NOTES.md. Keep confirmed owner decisions in the dated forms.
 
 For stage details see the [algorithm cards](../src/engine/ALGORITHM.md). For choosing roots, extending earlier papers, ruling on review findings and mixing reviewer families see the [editor's guide](EDITOR.md).
-
-### Settling release review (policy 7)
-
-New plans use settling policy 7. The first panel reads the whole manuscript independently. Later panels get the changed passages, their dependent uses and the open items. Source line numbers in those packets still refer to the frozen manuscript. On unchanged passages, ordinary new style findings become suggestions. Mathematical objections, required repairs and findings subject to limitation review still receive a disposition. The disposition groups objections by passage and claim and lists the issues still open. A positive delta verdict confirms a repair.
-
-Run `lean-exposition review RUN_ID --preflight --revision FILE` before submitting an edited candidate. This local command reports which checks ran and the candidate SHA-256 when it inspected a settling candidate. It selects possible mathematical edits heuristically and extracts recognizable locator text. Compare changed claims manually with the actual source, especially inequalities and hypotheses. On first adoption use `--preflight --manuscript FILE` for layout and disclosure checks, including the closing heading and formal language. A missing locator is printed explicitly. Resolve every listed accepted finding by editing its passage, recording an eligible owner ruling or confirming a qualification. Then submit the same file with `review RUN_ID --revision FILE`. Submission repeats the local checks.
-
-New runs use the convergence rule below, including when limitations must be repaired. Earlier runs keep their frozen rule. After a convergence stop the owner can qualify named editorial items through the ruling form, stop review, or submit a repaired candidate with `--resume-after-repair --revision FILE`. The repair still has to pass preflight. A ruling binds the finding’s claim to its passage digest. Applying a ruling to a mathematical finding requires its exact ID. A require-fix decision keeps its repair open. A ready candidate can receive one optional `review RUN_ID --final-read` within the plan's version limit.
-
-Keep descriptions of citation checking out of the manuscript, apart from the generated Limitations subsection described below. Each round generates CITATION-NOTE.md from its frozen ledger. The note discloses unavailable original-language sources, unpublished companions, blocked DOI resolution and paywalls or cookie walls. A wrong locator, contradicted attribution or missing check has its own disposition.
-
-### Accepted limitations and convergence
-
-A new plan can document a citation limitation only when the checker or adjudicator records `problem: missing-evidence`. This can cover a bibliography entry, locator, edition or source check. The other field values are `wrong-binding`, `false-or-misattributed` and `other`. These findings, missing checks and archived findings without the field stay open for repair or verification. Mathematical and owner-required repairs stay open. Concordance location failures are tool issues recorded in ISSUES.md.
-
-Accepted items appear in a `### Limitations` subsection under `## Citation note`, a separate, tool-generated section of the manuscript that intentionally follows "Sources and checking", and in `ISSUES.md` in the run directory with any open items. `auto` inserts the subsection. With manual `review`, a version that lacks it is held with "Add the generated limitations to the manuscript". Copy the `### Limitations` block from that round's `CITATION-NOTE.md` exactly into the Citation note section and submit the file with `--revision`. Exports include `ISSUES.md`. A limitation stays in the note when a later reader omits it. Verification, a confirmed repair, or a change to the cited reference, URL or locator can clear it.
-
-The draft gate, automatic repair and release review stop after two attempts that fail to beat their best open-finding count. For example, 5, 4, 5, 4 stops on the last 4. The release-review count starts again after a ready or documentation-only round with zero substantive findings. Repeated zero-count holds can still stop. The draft gate applies exact requested replacements and rechecks them, with a final exact edit and recheck at the plateau when applicable. A math error holds the gate immediately. Uncapped automatic repair and release review also stop when the same finding returns a third time after repair.
-
-Each improving attempt strictly lowers a nonnegative integer. Between improvements, two flat attempts exhaust the allowance. The gate's final exact recheck adds at most one attempt per best count. An unreadable independent report leaves release held. Other available work can proceed, and that reader receives a full read next time. Repeated submissions that leave the same round unchanged stop after two attempts. Retry and timeout limits still apply to individual calls. This gives every automatic drafting and review cycle a stopping point without a call cap or a fixed version limit.
-
-Read the stop reason and open findings in `ISSUES.md` and `STOP.md`. A ready paper or a pending owner decision ends the automatic review. After a convergence stop the owner can qualify named items, stop, or submit a repair with `review RUN_ID --resume-after-repair --revision FILE`.
-
-### Answering findings on a policy-7 revision
-
-After a recorded upgrade you can answer an open adjudicated finding on the next manuscript, including one the previous panel accepted without referral. Show the owner the finding and the candidate passage. Generate a form for the confirmed decision. Line numbers start at one.
-
-```sh
-lean-exposition owner-ruling-form RUN_ID --candidate next.md --line 12 --id "$finding" --owner "$owner" --decision reject --reason "$reason" --form decision.json
-lean-exposition review RUN_ID --revision next.md --candidate-ruling decision.json --repair-locators repairs.json --preflight
-```
-
-For a supersession, add `--supersedes OLD_FORM_SHA256` to the form command. Read the digest from the previous signed entry for that ID (`owner_form_sha256`). The new entry records both values. The original decision file stays in the run. For a batch, combine the entries from forms with identical bindings and signer. Every entry binds the original adjudicated claim and a particular candidate passage. An unnamed mathematical finding still needs its own disposition. A qualification requires a verbatim disclosure and independent confirmation.
-
-When the repair is elsewhere, give the operator’s locators as a JSON list, for example `[{"id":"v2/cold_read-2/F1","line":12,"quote":"Each defect is nonnegative"}]`. Quote changed text on that candidate line. For an evidence finding, point to the corresponding revised citation or passage and retain the evidence for the delta reader. An external note alone cannot supply a manuscript quote. Supply either or both files as needed. After preflight passes, submit the same revision with the same flags and any owner-specified call cap. Preflight checks the location. The delta reader must still confirm the repair against the original objection.
-
-Historical runs keep their frozen workflow. To adopt settling, use `review RUN_ID --upgrade-policy 7` after a completed version. This records the transition for the next version. Supply the repaired candidate with `--revision FILE` in the same command or a subsequent submission. A policy number alone cannot distinguish the earlier full-panel workflow from settling. The new round also records its settling marker and its parent's digest.
 
 ## What leaves your computer
 
