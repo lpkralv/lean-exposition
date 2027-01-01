@@ -2,6 +2,14 @@
 
 Lean exposition plans, drafts, reviews and packages an explanation of a Lean proof.
 
+## Example papers
+
+[Browse 19 expositions and one retired draft, ranked by completeness and evidence of correctness](https://github.com/lpkralv/lean-exposition-papers#readme). Each guide identifies the writing process, a passage worth reading and known errors or gaps. All these examples predate Lean Exposition 1.0.0.
+
+- [OEIS A386660](https://github.com/lpkralv/lean-exposition-papers/tree/main/oeis/a386660/v2) shows how one column of Pascal’s triangle controls a growth rate. The numerical example was checked separately.
+- [Tensor distances, Version 4](https://github.com/lpkralv/lean-exposition-papers/tree/main/tensor-distances/v4) works through a crossing and midpoint calculation. The final manuscript still lacks a full technical review.
+- [The VP ≠ VNP series](https://github.com/lpkralv/lean-exposition-papers/tree/main/vp-vnp) follows both branches of the proof and explains why a separate rewrite was retired.
+
 ## Install
 
 Install Python 3.11 or later and elan. Follow the guide to put `lean-exposition` on PATH and load the skills in Claude Code or Codex. [Installation guide](docs/GUIDE.md#install)
